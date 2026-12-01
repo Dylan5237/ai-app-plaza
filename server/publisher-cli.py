@@ -55,13 +55,24 @@ SECRET_PATTERNS = [
 ]
 SECRET_ASSIGNMENT_PATTERN = re.compile(
     rb"(?i)(?<![A-Za-z0-9_])[\"']?"
-    rb"(?:x-plaza-publish-key|publish[-_]?key|access[-_]?token|api[-_]?key|secret[-_]?key|client[-_]?secret|password)"
-    rb"[\"']?\s*[:=]\s*"
+    rb"(?P<key>x-plaza-publish-key|publish[-_]?key|access[-_]?token|api[-_]?key|secret[-_]?key|client[-_]?secret|password)"
+    rb"[\"']?\s*(?P<separator>[:=])\s*"
 )
 JS_SOURCE_SUFFIXES = {".cjs", ".cts", ".js", ".mjs", ".mts", ".ts", ".vue"}
 JS_MEMBER_REFERENCE_RE = re.compile(
-    rb"[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*"
+    rb"[A-Za-z_$][A-Za-z0-9_$]*(?:\s*(?:\.|\?\.)\s*[A-Za-z_$][A-Za-z0-9_$]*)*"
 )
+JS_EMPTY_COMPARISON_RE = re.compile(rb"""={1,2}[ \t]*(?:""|'')(?=[ \t]*(?:&&|\|\||[;,)\]}]|\r?\n|$))""")
+JS_EMPTY_FALLBACK_RE = re.compile(rb"""\s*\?\?\s*(?:""|'')""")
+# Recognize the credential-free validation and form expressions in built JS.
+# A call with different arguments or additional operations still gets scanned.
+JS_PASSWORD_SCHEMA_RE = re.compile(
+    rb"(?:z|external_exports)\.string\(\)\.min\([0-9]{1,6}\)\.max\([0-9]{1,6}\)"
+    rb"(?:" + re.escape(rb".refine((value) => Boolean(value.trim()) && !/[\r\n\0]/u.test(value))") + rb")?"
+)
+JS_PASSWORD_FIELD_LOOKUP_RE = re.compile(rb'document\.getElementById\("password"\);[ \t]*(?=\r?\n|$)')
+JS_CODE = 1
+JS_TEMPLATE_TEXT = 2
 JS_REFERENCE_CONTINUATION = b".[(+-*/%|&?^<>=!`"
 JS_REFERENCE_END = b";,)]}"
 JS_REGEX_PREFIX_KEYWORDS = {
@@ -459,12 +470,10 @@ def _js_regex_literal_end(raw: bytes, start: int) -> int:
 
 
 def _js_code_mask(raw: bytes) -> bytearray:
-    """Mark offsets in JS code, excluding strings, comments, and regex literals.
+    """Mark JS code and distinguish template text from other non-code bytes.
 
-    This intentionally uses a small lexical scan rather than a parser. Template
-    literals are treated as strings in full, including their interpolations; a
-    credential-like assignment inside an interpolation is therefore rejected
-    conservatively instead of receiving the reference exception.
+    This uses a lexical scan. The reference exception remains limited to code
+    outside template literals, including their interpolations.
     """
     mask = bytearray(len(raw))
     index = 0
@@ -478,6 +487,7 @@ def _js_code_mask(raw: bytes) -> bytearray:
     statement_start = True
     paren_stack: list[bool] = []
     brace_stack: list[bool] = []
+    template_braces: list[int] = []
     last_code_char = 0
     while index < len(raw):
         current = raw[index]
@@ -485,10 +495,28 @@ def _js_code_mask(raw: bytes) -> bytearray:
             if current == 0x5C:  # backslash
                 index += 2
                 continue
+            if quote == 0x60 and raw.startswith(b"${", index):
+                # Track interpolation braces to find the outer backtick even
+                # when the interpolation contains another template literal.
+                template_braces.append(len(brace_stack))
+                brace_stack.append(False)
+                quote = 0
+                expect_expression = True
+                pending_control_paren = False
+                pending_for_await = False
+                pending_block = False
+                pending_label_candidate = False
+                pending_labeled_block = False
+                statement_start = False
+                last_code_char = 0x7B
+                index += 2
+                continue
             if current == quote:
                 quote = 0
                 expect_expression = False
                 last_code_char = current
+            elif quote == 0x60:
+                mask[index] = JS_TEMPLATE_TEXT
             index += 1
             continue
         if current in (0x22, 0x27, 0x60):  # double, single, or template quote
@@ -500,7 +528,8 @@ def _js_code_mask(raw: bytes) -> bytearray:
             index += 1
             continue
         if current in b" \t\r\n\v\f":
-            mask[index] = 1
+            if not template_braces:
+                mask[index] = JS_CODE
             index += 1
             continue
         if raw.startswith(b"//", index):
@@ -533,7 +562,8 @@ def _js_code_mask(raw: bytes) -> bytearray:
                     index += 1
                 else:
                     break
-            mask[start:index] = b"\x01" * (index - start)
+            if not template_braces:
+                mask[start:index] = b"\x01" * (index - start)
             token = raw[start:index].lower()
             is_property = last_code_char == 0x2E
             is_for_await = pending_for_await and token == b"await" and not is_property
@@ -554,7 +584,8 @@ def _js_code_mask(raw: bytes) -> bytearray:
             last_code_char = raw[index - 1]
             continue
         if 0x30 <= current <= 0x39:
-            mask[index] = 1
+            if not template_braces:
+                mask[index] = JS_CODE
             expect_expression = False
             pending_for_await = False
             pending_label_candidate = False
@@ -563,7 +594,8 @@ def _js_code_mask(raw: bytes) -> bytearray:
             last_code_char = current
             index += 1
             continue
-        mask[index] = 1
+        if not template_braces:
+            mask[index] = JS_CODE
         if current == 0x28:
             paren_stack.append(pending_control_paren)
             pending_control_paren = False
@@ -593,6 +625,9 @@ def _js_code_mask(raw: bytes) -> bytearray:
             statement_start = is_block
         elif current == 0x7D:
             is_block = brace_stack.pop() if brace_stack else False
+            if template_braces and len(brace_stack) == template_braces[-1]:
+                template_braces.pop()
+                quote = 0x60
             expect_expression = is_block
             pending_block = False
             pending_control_paren = False
@@ -1010,6 +1045,30 @@ def _secret_assignment_value(raw: bytes, start: int, allow_python_prefix: bool =
     return b"".join(values), first_content_start, True, reliable
 
 
+def _is_safe_js_credential_use(raw: bytes, match: re.Match[bytes], value_start: int, code_mask: bytearray) -> bool:
+    separator = match.start("separator")
+    is_password = match.group("key").lower() == b"password"
+    if code_mask[separator] == code_mask[value_start] == JS_TEMPLATE_TEXT:
+        # Generated HTML assigns the fixed DOM node to a local variable.
+        return (
+            is_password and raw.endswith(b"const ", 0, match.start())
+            and JS_PASSWORD_FIELD_LOOKUP_RE.match(raw, value_start) is not None
+        )
+    if code_mask[separator] != JS_CODE or code_mask[value_start] != JS_CODE:
+        return False
+    if raw[separator] == 0x3D and JS_EMPTY_COMPARISON_RE.match(raw, separator + 1):
+        return True
+    if is_password and raw[separator] == 0x3A:
+        schema = JS_PASSWORD_SCHEMA_RE.match(raw, value_start)
+        if schema and _js_reference_ends_expression(raw, schema.end()):
+            return True
+    reference = JS_MEMBER_REFERENCE_RE.match(raw, value_start)
+    if not reference:
+        return False
+    fallback = JS_EMPTY_FALLBACK_RE.match(raw, reference.end())
+    return _js_reference_ends_expression(raw, fallback.end() if fallback else reference.end())
+
+
 def _looks_secret(raw: bytes, path: str) -> bool:
     if any(pattern.search(raw) for pattern in SECRET_PATTERNS):
         return True
@@ -1036,11 +1095,7 @@ def _looks_secret(raw: bytes, path: str) -> bool:
                     code_mask[start:end] = _js_code_mask(raw[start:end])
             else:
                 code_mask = _js_code_mask(raw)
-        reference = JS_MEMBER_REFERENCE_RE.match(raw, value_start)
-        if (
-            not reference or not code_mask[value_start]
-            or not _js_reference_ends_expression(raw, reference.end())
-        ):
+        if not _is_safe_js_credential_use(raw, match, value_start, code_mask):
             return True
     return False
 

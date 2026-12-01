@@ -827,6 +827,52 @@ test('secret assignment scanning preserves the 20-character literal threshold', 
   await assert.rejects(access(stateDir), { code: 'ENOENT' });
 });
 
+test('CLI distinguishes safe bundled JS credential uses from embedded credentials', async (t) => {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'plaza-publisher-bundled-js-'));
+  t.after(() => rm(temporary, { recursive: true, force: true }));
+  const root = await makeProject(temporary);
+  const sourcePath = path.join(root, 'src', 'bundle.mjs');
+  const args = ['--origin', 'http://127.0.0.1:1', '--project', root, '--dry-run'];
+  const comparison = 'const empty = url.username === "" && url.password === "" && url.pathname === "/";';
+  const nestedTemplate = 'const label = `prefix ${choice ? `${item.type}/${item.name}` : item.name}`;';
+  const header = 'const headers = { "xi-api-key": env.RUNTIME_API_KEY, "content-type": "application/json" };';
+  const reference = 'const password = runtime?.env.RUNTIME_PASSWORD ?? "";';
+  const schema = 'const fields = { password: z.string().min(1).max(4096) };';
+  const refinedSchema = String.raw`const fields = { password: z.string().min(1).max(4096).refine((value) => Boolean(value.trim()) && !/[\r\n\0]/u.test(value)) };`;
+  const html = [
+    'const page = `<script>',
+    '  const password = document.getElementById("password");',
+    '  password.focus();',
+    '</script>`;',
+  ].join('\n');
+  const cases = [
+    { name: 'empty password comparison', content: comparison, accepted: true },
+    { name: 'request header after a nested template', content: `${nestedTemplate}\n${header}`, accepted: true },
+    { name: 'runtime reference with an empty fallback', content: reference, accepted: true },
+    { name: 'password schema', content: schema, accepted: true },
+    { name: 'password schema with format checks', content: refinedSchema, accepted: true },
+    { name: 'password field lookup in generated HTML', content: html, accepted: true },
+    { name: 'nonempty comparison', content: comparison.replace('password === ""', 'password === "FixtureCredentialValueLongEnough123"'), accepted: false },
+    { name: 'embedded request header', content: 'const text = `prefix ${`api-key=FixtureCredentialValueLongEnough123;`}`;', accepted: false },
+    { name: 'literal request header after a nested template', content: `${nestedTemplate}\n${header.replace('env.RUNTIME_API_KEY', '"FixtureCredentialValueLongEnough123"')}`, accepted: false },
+    { name: 'nonempty fallback', content: reference.replace('?? ""', '?? "FixtureCredentialValueLongEnough123"'), accepted: false },
+    { name: 'schema with a hardcoded default', content: schema.replace('.max(4096)', '.max(4096).default("FixtureCredentialValueLongEnough123")'), accepted: false },
+    { name: 'hardcoded form password', content: html.replace('document.getElementById("password")', '"FixtureCredentialValueLongEnough123"'), accepted: false },
+    { name: 'credential alongside an empty comparison', content: `${comparison}\nconst key = "glpat-${'A'.repeat(20)}";`, accepted: false },
+  ];
+  for (const { name, content, accepted } of cases) {
+    await t.test(name, async () => {
+      await writeFile(sourcePath, `${content}\n`);
+      const result = await runCli(args);
+      assert.equal(result.code, accepted ? 0 : 2, `${result.stdout}\n${result.stderr}`);
+      if (!accepted) {
+        assert.equal(JSON.parse(result.stdout).diagnostics[0].code, 'SECRET_MARKER_FOUND');
+        assert.ok(!`${result.stdout}\n${result.stderr}`.includes('FixtureCredentialValueLongEnough123'));
+      }
+    });
+  }
+});
+
 test('CLI dry-run permits JS/TS credential references but still blocks secret literals and config credentials', async (t) => {
   const temporary = await mkdtemp(path.join(os.tmpdir(), 'plaza-publisher-secret-scan-'));
   t.after(() => rm(temporary, { recursive: true, force: true }));
