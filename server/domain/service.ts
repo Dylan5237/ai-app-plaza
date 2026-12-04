@@ -1,5 +1,6 @@
 import { appAccessPredicate, requireAppAction, initializePrivateApplication, accessRecord, type AppAccess, type ShareScope } from './app-access.js';
-import { rankSmartSearchCandidates, sanitizeModelQuestion, type SmartSearchAiConfig } from './smart-search-ai.js';
+import { rankSmartSearchCandidates, sanitizeModelQuestion, type SmartSearchAiConfig, type SmartSearchAiRanking } from './smart-search-ai.js';
+import { buildSmartSearchRefinement, type SmartSearchEmptyGuidance } from './smart-search-refinement.js';
 import { effectiveSmartSearchPrompt } from './smart-search-prompt.js';
 import {
   createCipheriv,
@@ -144,7 +145,7 @@ export interface PlazaService {
   changeLifecycle(id: string, action: AppLifecycleAction, expectedAppRevision: number, expectedLifecycleRevision: number, viewerId?: string): Promise<AppLifecycleChange>;
   list(options?: { query?: string; tags?: string[]; page?: number; pageSize?: number; includeHidden?: boolean; lifecycleStatus?: AppLifecycleStatus | 'all'; usage?: CatalogUsage; sort?: 'updated'; viewerId?: string; management?: boolean }): Promise<{ items: AppView[]; total: number; page: number; pageSize: number; tags: string[]; usageCounts: { platform: number; agent: number } }>;
   random(exclude?: string[], viewerId?: string): Promise<{ items: AppView[]; allShown: boolean }>;
-  smartSearch(query: string, viewerId?: string): Promise<{ mode: 'ai' | 'basic'; items: AppView[]; matches: Record<string, string[]>; reasons: Record<string, string>; question: string | null }>;
+  smartSearch(query: string, viewerId?: string): Promise<{ mode: 'ai' | 'basic'; items: AppView[]; matches: Record<string, string[]>; reasons: Record<string, string>; question: string | null; emptyGuidance?: SmartSearchEmptyGuidance }>;
   app(id: string, options?: { includeHidden?: boolean; viewerId?: string; management?: boolean }): Promise<AppView>;
   instructions(id: string, entryId: string, options?: { includeHidden?: boolean; viewerId?: string; management?: boolean }): Promise<{ text: string; compatibility: string[]; source: AppSource; instructionsPath: string; version: string; distribution: Record<string, unknown> }>;
   distributionPackage(id: string, assetId: string, viewerId?: string): Promise<{ id: string; sha256: string; bytes: Buffer }>;
@@ -1628,14 +1629,15 @@ export function createService(config: ServiceConfig): PlazaService {
       if (!text || text.length > 500) {
         throw new DomainError(400, 'VALIDATION_FAILED', 'query 必须是 1 到 500 个字符的文本。');
       }
+      const emptyGuidance = async (model?: SmartSearchAiRanking) => {
+        const visibleTags = await catalogTags(config.db, config.audience, ['published'], viewerId);
+        return buildSmartSearchRefinement(text, visibleTags, model);
+      };
       const tokens = searchTokens(text);
       // Recall-oriented matching: OR across all tokens (unlike list's group AND), so
       // natural-language filler words do not zero out the result set.
       const flatTokens = [...new Set(tokens.flat())].filter(token => token.length >= 2);
       const ai = config.smartSearchAi;
-      // Without a model and without a usable keyword there is no honest match; return
-      // empty instead of degenerating into an unfiltered recency list.
-      if (!flatTokens.length && !ai) return { mode: 'basic' as const, items: [], matches: {}, reasons: {}, question: null };
       // Keyword recall keeps a wide 100-app pool: the keyword path (and any degradation
       // from the model path) must not lose older, highly relevant apps to recency.
       const params: unknown[] = [config.audience, viewerId ?? null];
@@ -1698,7 +1700,11 @@ export function createService(config: ServiceConfig): PlazaService {
             reasons[pick.id] = pick.why.trim();
             if (items.length >= 3) break;
           }
-          return { mode: 'ai' as const, items: await attachVisibilities(items, viewerId), matches, reasons, question: sanitizeModelQuestion(ranking.question) };
+          const question = sanitizeModelQuestion(ranking.question);
+          return {
+            mode: 'ai' as const, items: await attachVisibilities(items, viewerId), matches, reasons, question,
+            ...(!items.length && !question ? { emptyGuidance: await emptyGuidance(ranking) } : {}),
+          };
         } catch {
           // Model unavailable or its reply was unusable: answer with the keyword path below.
         }
@@ -1712,7 +1718,10 @@ export function createService(config: ServiceConfig): PlazaService {
         })
         .sort((left, right) => right.relevance - left.relevance)
         .map(entry => entry.item);
-      return { mode: 'basic' as const, items: await attachVisibilities(ranked.slice(0, 8), viewerId), matches, reasons: {}, question: null };
+      return {
+        mode: 'basic' as const, items: await attachVisibilities(ranked.slice(0, 8), viewerId), matches, reasons: {}, question: null,
+        ...(!ranked.length ? { emptyGuidance: await emptyGuidance() } : {}),
+      };
     },
 
     async app(id, options = {}) {
