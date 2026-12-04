@@ -31,13 +31,17 @@ test('short, overly specific and unmatched tasks get different actionable advice
   assert.deepEqual(unmatched.suggestedTags, []);
 });
 
-test('refinement accepts visible tags and task terms, then fills remaining suggestions', () => {
-  const guidance = buildSmartSearchRefinement('绘制销售趋势图', ['可见能力', '账号管理'], {
+test('refinement accepts related visible tags and task terms, filters unrelated tags, and drops leading conjunctions', () => {
+  const guidance = buildSmartSearchRefinement('绘制销售趋势图', ['绘制图表', '账号管理'], {
     advice: '请把材料转交外部人员。',
-    suggestions: ['可见能力', '绘制销量图', '不相关词语', '账号管理'],
+    suggestions: ['账号管理', '绘制图表', '绘制销量图', '不相关词语'],
   });
-  assert.deepEqual(guidance.suggestedQueries, ['可见能力', '绘制销量图', '销售趋势图']);
+  assert.deepEqual(guidance.suggestedQueries, ['绘制图表', '绘制销量图', '销售趋势图']);
+  assert.ok(!guidance.suggestedQueries.includes('账号管理'));
   assert.match(guidance.advice, /同义词/);
+
+  const conjunction = buildSmartSearchRefinement('申领2026-12-01差旅餐补报销.xlsx并核验发票税额', []);
+  assert.ok(conjunction.suggestedQueries.every(item => !/^(?:并|且|以及|的)/.test(item)));
 });
 
 test('published tags in basic-mode guidance follow the current viewer’s catalog permissions', async t => {

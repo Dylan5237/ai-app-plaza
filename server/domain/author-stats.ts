@@ -1,10 +1,11 @@
+import { appAccessPredicate } from './app-access.js';
 import type { Database } from './database.js';
 import type { Config } from '../config.js';
 
 type AuthorStatsPeriod = '7d' | '30d' | '90d';
 type Activity = { exposed: number; detailSessions: number; usages: number; shares: number };
 type Day = Activity & { day: string };
-type App = Activity & { id: string; name: string; lifecycleStatus: 'published' | 'offline' };
+type App = Activity & { id: string; name: string; lifecycleStatus: 'published' | 'offline'; publiclyBrowsable: boolean };
 
 const dayMs = 86_400_000;
 const beijingDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -23,7 +24,8 @@ export async function authorAppStats(db: Database, settings: Config['analytics']
   const { rows: [counts] } = await db.query<{
     items: App[]; days: Day[]; exposed: string; detailSessions: string; usages: string; shares: string;
   }>(`WITH managed_apps AS (
-      SELECT a.id, s.manifest->>'name' AS name, COALESCE(l.status, 'published') AS "lifecycleStatus"
+      SELECT a.id, s.manifest->>'name' AS name, COALESCE(l.status, 'published') AS "lifecycleStatus",
+        (COALESCE(l.status, 'published') = 'published' AND ${appAccessPredicate('$1::uuid', false, 'a')}) AS "publiclyBrowsable"
       FROM catalog_apps a
       JOIN published_snapshots s ON s.id = a.current_snapshot_id
       JOIN plaza_app_access p ON p.app_id = a.id

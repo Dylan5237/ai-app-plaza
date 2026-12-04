@@ -116,11 +116,14 @@ test('upload cancellation rejects live and linked operations and prevents both r
   h.gitlab.state.delayMs = 0;
   assert.equal(h.managed.isUploadActive(op.id), false);
   assert.equal((await h.db.query('SELECT active_lease_until FROM managed_publish_operations WHERE id=$1', [op.id])).rows[0].active_lease_until, null);
+  await setOld();
+  const beforeReceipt = (await h.db.query('SELECT updated_at, active_lease_until FROM managed_publish_operations WHERE id=$1', [op.id])).rows[0];
   assert.equal((await h.managed.receipt(publishKey, idempotencyKey)).status, 'recovery_required');
+  const afterReceipt = (await h.db.query('SELECT updated_at, active_lease_until FROM managed_publish_operations WHERE id=$1', [op.id])).rows[0];
+  assert.deepEqual(afterReceipt, beforeReceipt, 'receipt check must remain read-only and preserve idle cancel eligibility');
 
   const linked = (await h.db.query('SELECT id FROM managed_publish_operations WHERE publication_id=$1', [h.seeds.firstUpload.publicationId])).rows[0].id;
   assert.equal((await call(`/api/management/uploads/${linked}/cancel`, 'POST')).json().error.code, 'UPLOAD_ALREADY_SUBMITTED');
-  await setOld();
   const writes = h.gitlab.state.writes.length;
   assert.deepEqual((await call(cancellation, 'POST')).json(), { cancelled: true });
   assert.equal((await call(cancellation, 'POST')).json().error.code, 'OPERATION_CANCELLED');
@@ -154,6 +157,51 @@ test('upload cancellation rejects live and linked operations and prevents both r
   assert.equal(stopped.publication_id, null);
   assert.ok(stopped.cancelled_at);
   assert.equal(h.gitlab.state.writes.length, writes);
+
+  const v1Bundle = {
+    ...bundle,
+    files: bundle.files.map(file => file.path === 'ai-app.json'
+      ? { ...file, content: Buffer.from(JSON.stringify({ ...source, projectVersion: '1.0.1' })).toString('base64') }
+      : file),
+  };
+  const v2Bundle = {
+    ...bundle,
+    files: bundle.files.map(file => file.path === 'ai-app.json'
+      ? { ...file, content: Buffer.from(JSON.stringify({ ...source, projectVersion: '1.0.2' })).toString('base64') }
+      : file),
+  };
+  const updateKey = randomBytes(32).toString('base64url');
+  h.gitlab.state.delayMs = 0;
+  const v1 = await h.managed.submit(v1Bundle, updateKey, randomUUID());
+  const requestStart = h.gitlab.state.requests.length;
+  h.gitlab.state.delayMs = 350;
+  const freezeRace = h.managed.submit({ ...v2Bundle, managedAppId: v1.managedAppId, expectedAppRevision: 0 }, updateKey, randomUUID());
+  const freezeRejected = assert.rejects(freezeRace, { code: 'OPERATION_CANCELLED' });
+  void freezeRejected.catch(() => undefined);
+  let freezingId: string | undefined;
+  let commitReadSeen = false;
+  for (let remaining = 100; remaining > 0 && !(freezingId && commitReadSeen); remaining--) {
+    freezingId ??= (await h.db.query<{ id: string }>(
+      `SELECT operation.id FROM managed_publish_operations operation JOIN managed_app_bindings binding ON binding.id=operation.binding_id
+       WHERE binding.id=$1 AND operation.tag='v1.0.2' AND operation.active_lease_until > now()`,
+      [v1.managedAppId],
+    )).rows[0]?.id;
+    commitReadSeen = h.gitlab.state.requests.slice(requestStart)
+      .some(entry => entry.method === 'GET' && entry.path.includes('/repository/commits/'));
+    if (!(freezingId && commitReadSeen)) await delay(20);
+  }
+  assert.ok(freezingId && commitReadSeen, 'expected update upload to pause while verifying historical commit');
+  await h.db.query(`UPDATE managed_publish_operations SET active_lease_until=now()-interval '1 minute',
+    updated_at=now()-interval '4 minutes' WHERE id=$1`, [freezingId]);
+  await peer.managed!.cancelUpload(freezingId, { audience: h.config.audience });
+  h.gitlab.state.delayMs = 0;
+  await freezeRejected;
+  const afterFreezeCancel = (await h.db.query<{ base_commit_sha: string | null; cancelled_at: Date; updated_at: Date }>(
+    'SELECT base_commit_sha, cancelled_at, updated_at FROM managed_publish_operations WHERE id=$1',
+    [freezingId],
+  )).rows[0];
+  assert.equal(afterFreezeCancel.base_commit_sha, null);
+  assert.equal(afterFreezeCancel.updated_at.getTime(), afterFreezeCancel.cancelled_at.getTime());
 });
 
 test('management scope covers publications, protected uploads and unbound operations in a shared database', async t => {
@@ -211,6 +259,27 @@ test('management scope covers publications, protected uploads and unbound operat
   assert.equal((await request(`publications/${original}`)).statusCode, 404);
   assert.equal((await request('pending?query=sample-72')).json().total, 0);
   assert.equal((await request(`publications/${original}`, different.app)).statusCode, 200);
+  // Unattributed historical rows without a catalog match fail closed across all shared instances.
+  const unmarkedPub = randomUUID();
+  await h.db.query(`INSERT INTO publications (id, actor_id, idempotency_digest, request_hash, submission, status,
+    candidate_app_id, preview_jsonb, next_action, expires_at, created_at, updated_at, source_instance, audience)
+    VALUES ($1, 'legacy-unmarked-actor', $2, 'legacy-hash', $3::jsonb, 'preview_ready', $4, $5::jsonb, 'confirm',
+    now()+interval '1 hour', now(), now(), NULL, NULL)`,
+  [unmarkedPub, randomUUID(), JSON.stringify({ projectId: 999, appKey: 'legacy-unmarked-app' }), randomUUID(),
+    JSON.stringify({ version: '1.0.0', manifest: { name: '无归属历史预览', appKey: 'legacy-unmarked-app', maintainers: [] } })]);
+  const unmarkedBinding = randomUUID(), unmarkedOp = randomUUID();
+  await h.db.query('INSERT INTO managed_app_bindings(id,app_key,source_instance,publish_key_digest,created_at,updated_at) VALUES($1,$2,NULL,$3,now(),now())',
+    [unmarkedBinding, 'legacy-unmarked-upload', randomUUID()]);
+  await h.db.query(`INSERT INTO managed_publish_operations(id,binding_id,idempotency_digest,request_digest,manifest_path,
+    project_id,branch,tag,status,created_at,updated_at,audience)
+    VALUES($1,$2,$3,'fixture','ai-app.json',NULL,'main','v1.0.0','prepared',now()-interval '4 minutes',now()-interval '4 minutes',NULL)`,
+  [unmarkedOp, unmarkedBinding, randomUUID()]);
+  for (const instanceApp of [h.app, different.app, remote.app]) {
+    assert.equal((await request(`publications/${unmarkedPub}`, instanceApp)).statusCode, 404);
+    assert.equal((await request(`publications/${unmarkedPub}/cancel`, instanceApp, 'POST')).statusCode, 404);
+    assert.equal((await request(`uploads/${unmarkedOp}/cancel`, instanceApp, 'POST')).statusCode, 404);
+    assert.equal((await request('pending?query=legacy-unmarked', instanceApp)).json().total, 0);
+  }
 });
 
 test('identity pending reads and cancellation use publication claims and current application maintenance', async t => {

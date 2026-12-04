@@ -73,9 +73,9 @@ async function seedPublication(fixture: ManagementFixture, index: number) {
     `INSERT INTO publications
        (id, actor_id, idempotency_digest, request_hash, submission, status, revision, digest,
         candidate_app_id, expected_app_revision, app_id, preview_jsonb, next_action, expires_at,
-        created_at, updated_at)
+        created_at, updated_at, source_instance, audience)
      VALUES ($1, $2, $3, $4, $5::jsonb, 'preview_ready', 1, $6, $7, NULL, NULL, $8::jsonb,
-        'confirm', $9, $10, $10)`,
+        'confirm', $9, $10, $10, $11, $12)`,
     [
       publicationId,
       `pagination-fixture-${suffix}`,
@@ -87,6 +87,8 @@ async function seedPublication(fixture: ManagementFixture, index: number) {
       JSON.stringify(preview),
       new Date(Date.now() + 30 * 24 * 60 * 60 * 1_000).toISOString(),
       createdAt,
+      fixture.gitlab.url.replace(/\/+$/, ''),
+      fixture.config.audience,
     ],
   );
   return { id: publicationId, appKey, name };
@@ -100,15 +102,15 @@ async function seedUpload(fixture: ManagementFixture, index: number) {
   const unique = randomUUID();
   const createdAt = new Date(Date.now() - index * 1_000).toISOString();
   await fixture.db.query(
-    `INSERT INTO managed_app_bindings (id, app_key, publish_key_digest, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $4)`,
-    [bindingId, appKey, digest(`pagination-publish-key-${unique}`), createdAt],
+    `INSERT INTO managed_app_bindings (id, app_key, source_instance, publish_key_digest, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $5)`,
+    [bindingId, appKey, fixture.gitlab.url.replace(/\/+$/, ''), digest(`pagination-publish-key-${unique}`), createdAt],
   );
   await fixture.db.query(
     `INSERT INTO managed_publish_operations
        (id, binding_id, idempotency_digest, request_digest, manifest_path, expected_app_revision,
-        base_commit_sha, project_id, branch, commit_sha, tag, publication_id, status, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, 'ai-app.json', NULL, NULL, NULL, 'main', NULL, $5, NULL, 'prepared', $6, $6)`,
+        base_commit_sha, project_id, branch, commit_sha, tag, publication_id, status, created_at, updated_at, audience)
+     VALUES ($1, $2, $3, $4, 'ai-app.json', NULL, NULL, NULL, 'main', NULL, $5, NULL, 'prepared', $6, $6, $7)`,
     [
       operationId,
       bindingId,
@@ -116,6 +118,7 @@ async function seedUpload(fixture: ManagementFixture, index: number) {
       digest(`pagination-upload-request-${unique}`),
       `v1.0.${index + 1}`,
       createdAt,
+      fixture.config.audience,
     ],
   );
   return { id: operationId, appKey };

@@ -135,7 +135,7 @@ async function findUnexposedApps() {
   detailsTitle.value?.focus()
 }
 
-async function openOfflineDetail(id) {
+async function openManagedDetail(id) {
   offlineDetailRequested.value = true
   await nextTick()
   await offlineDetail.value?.openApp(id)
@@ -262,8 +262,8 @@ async function openOfflineDetail(id) {
               <td role="cell" class="usage-value"><span class="mobile-label" aria-hidden="true">使用意向</span>{{ formatCount(item.usages) }}</td>
               <td role="cell"><span class="mobile-label" aria-hidden="true">分享复制</span>{{ formatCount(item.shares) }}</td>
               <td role="cell" class="detail-link">
-                <a v-if="item.lifecycleStatus === 'published'" :href="publicPath('/?app=' + encodeURIComponent(item.id))" :aria-label="'查看详情：' + item.name">查看详情</a>
-                <button v-else class="text-button" type="button" :aria-label="'查看详情：' + item.name" @click="openOfflineDetail(item.id)">查看详情</button>
+                <a v-if="item.lifecycleStatus === 'published' && item.publiclyBrowsable" :href="publicPath('/?app=' + encodeURIComponent(item.id))" :aria-label="'查看详情：' + item.name">查看详情</a>
+                <button v-else class="text-button" type="button" :aria-label="'查看详情：' + item.name" @click="openManagedDetail(item.id)">查看详情</button>
               </td>
             </tr>
           </tbody>

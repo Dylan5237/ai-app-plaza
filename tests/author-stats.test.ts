@@ -15,14 +15,14 @@ test('author stats aggregate only managed apps and deduplicate detail sessions p
   const member = await h.login('fixture-member');
   const settings = h.config.analytics!;
 
-  const [owned, maintained, quiet, deleted, other] = await Promise.all(
-    Array.from({ length: 5 }, (_, index) => seedTagCatalog(h.db, h.config.audience, ['统计测试'], index + 1)),
+  const [owned, maintained, quiet, deleted, other, restricted] = await Promise.all(
+    [1, 2, 3, 4, 5, 7].map(index => seedTagCatalog(h.db, h.config.audience, ['统计测试'], index)),
   );
   const foreign = await seedTagCatalog(h.db, '另一个广场目录', ['统计测试'], 6);
   await h.db.query(`INSERT INTO plaza_app_access(app_id,owner_id,scope,maintainer_ids) VALUES
-    ($1,$6,'all','{}'), ($2,$7,'self',ARRAY[$6]::uuid[]), ($3,$6,'self','{}'),
-    ($4,$6,'self','{}'), ($5,$7,'all','{}')`,
-  [owned.appId, maintained.appId, quiet.appId, deleted.appId, other.appId, owner.user.id, member.user.id]);
+    ($1,$7,'all','{}'), ($2,$8,'self',ARRAY[$7]::uuid[]), ($3,$7,'self','{}'),
+    ($4,$7,'self','{}'), ($5,$8,'all','{}'), ($6,$8,'self',ARRAY[$7]::uuid[])`,
+  [owned.appId, maintained.appId, quiet.appId, deleted.appId, other.appId, restricted.appId, owner.user.id, member.user.id]);
   await h.db.query("INSERT INTO plaza_app_access(app_id,owner_id,scope) VALUES ($1,$2,'all')", [foreign.appId, owner.user.id]);
   await h.db.query(`INSERT INTO catalog_app_lifecycle(app_id,status,revision,updated_at) VALUES
     ($1,'offline',1,now()), ($2,'deleted',1,now())`, [maintained.appId, deleted.appId]);
@@ -71,13 +71,14 @@ test('author stats aggregate only managed apps and deduplicate detail sessions p
   assert.deepEqual({ period: result.period, rangeDays: result.rangeDays, start: result.start, end: result.end },
     { period: '7d', rangeDays: 7, start: start7d, end: now.toISOString() });
   assert.deepEqual(result.summary, {
-    totalAppCount: 3, activeAppCount: 2, zeroExposureAppCount: 2,
+    totalAppCount: 4, activeAppCount: 2, zeroExposureAppCount: 3,
     totalExposed: 1, distinctDetailSessions: 1, totalUsages: 2, totalShares: 1,
   });
   assert.deepEqual(result.items, [
-    { id: owned.appId, name: owned.source.name, lifecycleStatus: 'published', exposed: 1, detailSessions: 1, usages: 1, shares: 0 },
-    { id: maintained.appId, name: maintained.source.name, lifecycleStatus: 'offline', exposed: 0, detailSessions: 1, usages: 1, shares: 1 },
-    { id: quiet.appId, name: quiet.source.name, lifecycleStatus: 'published', exposed: 0, detailSessions: 0, usages: 0, shares: 0 },
+    { id: owned.appId, name: owned.source.name, lifecycleStatus: 'published', publiclyBrowsable: true, exposed: 1, detailSessions: 1, usages: 1, shares: 0 },
+    { id: maintained.appId, name: maintained.source.name, lifecycleStatus: 'offline', publiclyBrowsable: false, exposed: 0, detailSessions: 1, usages: 1, shares: 1 },
+    { id: quiet.appId, name: quiet.source.name, lifecycleStatus: 'published', publiclyBrowsable: true, exposed: 0, detailSessions: 0, usages: 0, shares: 0 },
+    { id: restricted.appId, name: restricted.source.name, lifecycleStatus: 'published', publiclyBrowsable: false, exposed: 0, detailSessions: 0, usages: 0, shares: 0 },
   ]);
   assert.deepEqual(result.days, [
     { day: '2026-11-05', exposed: 1, detailSessions: 0, usages: 0, shares: 0 },
@@ -93,10 +94,10 @@ test('author stats aggregate only managed apps and deduplicate detail sessions p
   }
   const memberView = await authorAppStats(h.db, settings, member.user.id, h.config.audience, '7d', now);
   assert.equal(memberView.status, 'available');
-  assert.deepEqual(new Set(memberView.items.map(item => item.id)), new Set([maintained.appId, other.appId]));
+  assert.deepEqual(new Set(memberView.items.map(item => item.id)), new Set([maintained.appId, other.appId, restricted.appId]));
   assert.equal(memberView.summary.distinctDetailSessions, 2);
 
-  await h.db.query("UPDATE plaza_app_access SET maintainer_ids='{}' WHERE app_id=$1", [maintained.appId]);
+  await h.db.query("UPDATE plaza_app_access SET maintainer_ids='{}' WHERE app_id IN ($1, $2)", [maintained.appId, restricted.appId]);
   const revoked = await authorAppStats(h.db, settings, owner.user.id, h.config.audience, '7d', now);
   assert.equal(revoked.status, 'available');
   assert.deepEqual(revoked.items.map(item => item.id), [owned.appId, quiet.appId]);

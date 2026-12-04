@@ -77,7 +77,7 @@ async function confirm(fixture: Pick<Awaited<ReturnType<typeof createApp>>, 'ser
   return registered;
 }
 
-async function seed(fixture: Awaited<ReturnType<typeof createApp>>, db: Awaited<ReturnType<typeof openDatabase>>) {
+async function seed(fixture: Awaited<ReturnType<typeof createApp>>, db: Awaited<ReturnType<typeof openDatabase>>, sourceInstance: string, audience: string) {
   const managed = fixture.managed;
   if (!managed) throw new Error('Managed publishing must be enabled for the management fixture.');
 
@@ -128,7 +128,7 @@ async function seed(fixture: Awaited<ReturnType<typeof createApp>>, db: Awaited<
   const webCurrent = await managed.current(webUpload.managedAppId, webKey);
   if (!registeredWeb.appId || !webCurrent.appId) throw new Error('Fixture Web application was not registered.');
 
-  const prepared = await seedPreparedPlaceholder(db);
+  const prepared = await seedPreparedPlaceholder(db, sourceInstance, audience);
   return {
     update: {
       appId: current.appId,
@@ -152,7 +152,7 @@ async function seed(fixture: Awaited<ReturnType<typeof createApp>>, db: Awaited<
   };
 }
 
-async function seedPreparedPlaceholder(db: Awaited<ReturnType<typeof openDatabase>>) {
+async function seedPreparedPlaceholder(db: Awaited<ReturnType<typeof openDatabase>>, sourceInstance: string, audience: string) {
   const bindingId = randomUUID();
   const operationId = randomUUID();
   const publishKey = randomBytes(32).toString('base64url');
@@ -162,16 +162,16 @@ async function seedPreparedPlaceholder(db: Awaited<ReturnType<typeof openDatabas
   const requestDigest = createHash('sha256').update('prepared management fixture only').digest('hex');
   const now = new Date();
   await db.query(
-    `INSERT INTO managed_app_bindings (id, app_key, publish_key_digest, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $4)`,
-    [bindingId, 'fixture-prepared-placeholder', publishKeyDigest, now],
+    `INSERT INTO managed_app_bindings (id, app_key, source_instance, publish_key_digest, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $5)`,
+    [bindingId, 'fixture-prepared-placeholder', sourceInstance, publishKeyDigest, now],
   );
   await db.query(
     `INSERT INTO managed_publish_operations
        (id, binding_id, idempotency_digest, request_digest, manifest_path, expected_app_revision,
-        base_commit_sha, project_id, branch, commit_sha, tag, publication_id, status, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, 'ai-app.json', NULL, NULL, NULL, 'main', NULL, 'v0.1.0', NULL, 'prepared', $5, $5)`,
-    [operationId, bindingId, idempotencyDigest, requestDigest, now],
+        base_commit_sha, project_id, branch, commit_sha, tag, publication_id, status, created_at, updated_at, audience)
+     VALUES ($1, $2, $3, $4, 'ai-app.json', NULL, NULL, NULL, 'main', NULL, 'v0.1.0', NULL, 'prepared', $5, $5, $6)`,
+    [operationId, bindingId, idempotencyDigest, requestDigest, now, audience],
   );
   return { bindingId, operationId, appKey: 'fixture-prepared-placeholder', status: 'prepared' as const };
 }
@@ -202,7 +202,7 @@ export async function startManagementFixture({ port, path = 'memory://', staticD
     app = created.app;
     if (!created.managed) throw new Error('Managed publishing is unavailable in this app configuration.');
     await app.listen({ port: chosenPort, host: '127.0.0.1' });
-    const seeds = await seed(created, db);
+    const seeds = await seed(created, db, gitlab.url.replace(/\/+$/, ''), config.audience);
     let closed = false;
     return {
       app,

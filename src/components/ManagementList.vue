@@ -223,20 +223,20 @@ onUnmounted(() => { ++sequence; window.removeEventListener('focus', revalidateAc
         <el-table-column v-if="!isApps" label="类型" width="124"><template #default="{ row }">
           <el-tag effect="plain" :type="row.recordKind === 'upload' ? 'info' : 'primary'">{{ row.recordKind === 'upload' ? '上传占位' : '待确认预览' }}</el-tag>
         </template></el-table-column>
-        <el-table-column label="应用" min-width="210"><template #default="{ row }"><div class="record-app">
+        <el-table-column label="应用" min-width="190"><template #default="{ row }"><div class="record-app">
           <button v-if="isApps" type="button" :title="name(row)" class="record-name" @click="emit('open-app', row.id)">{{ name(row) }}</button>
           <strong v-else-if="name(row) !== key(row)" :title="name(row)">{{ name(row) }}</strong>
           <span :title="key(row)" :class="{ 'record-key-name': !isApps && name(row) === key(row) }">{{ key(row) }}</span>
           <small v-if="showTransfers && transferByApp.has(row.id)" class="transfer-state">{{ transferByApp.get(row.id).receiver_id === identity.user?.id ? '待你接收' : '交接待确认' }}</small>
         </div></template></el-table-column>
-        <el-table-column label="版本" min-width="110" show-overflow-tooltip><template #default="{ row }">{{ version(row) }}</template></el-table-column>
-        <el-table-column :label="isApps ? '作者' : '维护者'" min-width="135" show-overflow-tooltip><template #default="{ row }">{{ authors(row) }}</template></el-table-column>
-        <el-table-column label="状态" min-width="140"><template #default="{ row }">
+        <el-table-column label="版本" min-width="80" show-overflow-tooltip><template #default="{ row }">{{ version(row) }}</template></el-table-column>
+        <el-table-column :label="isApps ? '作者' : '维护者'" min-width="104" show-overflow-tooltip><template #default="{ row }">{{ authors(row) }}</template></el-table-column>
+        <el-table-column label="状态" min-width="104"><template #default="{ row }">
           <el-tag :type="row.expired || row.status === 'failed' ? 'warning' : 'info'" effect="light">{{ stateLabel(row) }}</el-tag>
           <small v-if="row.inProgress" class="record-reason">上传处理中</small>
         </template></el-table-column>
-        <el-table-column label="更新时间" min-width="180" show-overflow-tooltip><template #default="{ row }">{{ date(row.updatedAt || row.createdAt) }}</template></el-table-column>
-        <el-table-column label="操作" :width="isApps ? managementMode === 'identity' ? 460 : 340 : 310"><template #default="{ row }"><div class="management-actions">
+        <el-table-column label="更新时间" min-width="150" show-overflow-tooltip><template #default="{ row }">{{ date(row.updatedAt || row.createdAt) }}</template></el-table-column>
+        <el-table-column label="操作" :width="isApps ? managementMode === 'identity' ? 430 : 340 : 310"><template #default="{ row }"><div class="management-actions">
           <template v-if="isApps">
             <el-button link type="primary" :data-testid="`management-detail-${row.id}`" @click="emit('open-app', row.id)">详情</el-button>
             <el-button v-if="managementMode === 'identity'" link type="primary" :disabled="transferDecision?.busy || transferDecision?.uncertain" @click="emit('open-access', row.id)">归属与权限</el-button>
@@ -318,7 +318,7 @@ onUnmounted(() => { ++sequence; window.removeEventListener('focus', revalidateAc
 .upload-progress { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; }
 .upload-progress dt { color: var(--plaza-muted); }
 .upload-progress dd { margin: 0; overflow-wrap: anywhere; }
-.management-actions { display: flex; gap: 11px; align-items: center; flex-wrap: wrap; }
+.management-actions { display: flex; gap: 6px 10px; align-items: center; flex-wrap: wrap; }
 .management-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .management-actions :deep(.el-button) { font-size: 12px; }
 .management-footer { position: relative; display: flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 12px; min-height: 48px; padding: 0 16px; border-top: 1px solid rgb(32 42 59 / .06); color: var(--plaza-muted); font-size: 11.5px; line-height: 18px; }

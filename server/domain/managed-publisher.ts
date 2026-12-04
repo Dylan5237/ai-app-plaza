@@ -207,6 +207,15 @@ export const uploadRecentSql = "(COALESCE(operation.active_lease_until > now(), 
 export const uploadHasPublicationSql = `operation.publication_id IS NOT NULL OR EXISTS (
   SELECT 1 FROM publications WHERE managed_operation_id=operation.id
 )`;
+export function uploadScopeSql(instance: string, audience: string): string {
+  const appMatch = `a.instance_id=${instance}
+    AND a.project_id=COALESCE(operation.project_id, binding.project_id) AND a.app_key=binding.app_key`;
+  return `((binding.source_instance=${instance} AND operation.audience=${audience})
+    OR ((binding.source_instance IS NULL OR binding.source_instance=${instance})
+      AND (operation.audience IS NULL OR operation.audience=${audience})
+      AND EXISTS (SELECT 1 FROM catalog_apps a JOIN published_snapshots s ON s.id=a.current_snapshot_id
+        WHERE ${appMatch} AND s.audience=${audience})))`;
+}
 export function uploadVisibilitySql(instance: string, audience: string, actor?: string): string {
   const appMatch = `a.instance_id=${instance}
     AND a.project_id=COALESCE(operation.project_id, binding.project_id) AND a.app_key=binding.app_key`;
@@ -216,12 +225,7 @@ export function uploadVisibilitySql(instance: string, audience: string, actor?: 
     : `NOT EXISTS (SELECT 1 FROM catalog_apps a LEFT JOIN published_snapshots s ON s.id=a.current_snapshot_id
       WHERE ${appMatch} AND (s.audience IS DISTINCT FROM ${audience}
         OR EXISTS (SELECT 1 FROM plaza_app_access ap WHERE ap.app_id=a.id)))`;
-  return `(binding.source_instance IS NULL OR binding.source_instance=${instance})
-    AND (operation.audience IS NULL OR operation.audience=${audience})
-    AND (binding.source_instance IS NOT NULL OR NOT EXISTS (
-      SELECT 1 FROM catalog_apps a WHERE a.instance_id<>${instance}
-        AND (a.id=binding.public_app_id OR (a.project_id=COALESCE(operation.project_id, binding.project_id) AND a.app_key=binding.app_key))
-    )) AND ${access}`;
+  return `${uploadScopeSql(instance, audience)} AND ${access}`;
 }
 
 class GitLabApiError extends Error {
@@ -859,10 +863,17 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
       const saved = await config.db.query<OperationRecord>(
         `UPDATE managed_publish_operations
             SET base_commit_sha = COALESCE(base_commit_sha, $2), updated_at = $3
-          WHERE id = $1 AND commit_sha IS NULL RETURNING *`,
+          WHERE id = $1 AND commit_sha IS NULL AND cancelled_at IS NULL RETURNING *`,
         [operation.id, baseSha, new Date()],
       );
-      if (!saved.rows[0]?.base_commit_sha) throw stateConflict();
+      if (!saved.rows[0]?.base_commit_sha) {
+        const current = (await config.db.query<{ cancelled_at: Date | null }>(
+          'SELECT cancelled_at FROM managed_publish_operations WHERE id=$1',
+          [operation.id],
+        )).rows[0];
+        if (current?.cancelled_at) throw operationCancelled();
+        throw stateConflict();
+      }
       operation = saved.rows[0];
     }
     const baseEntries = operation.base_commit_sha
@@ -1386,33 +1397,29 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
       const digest = idempotencyDigest(binding.id, idempotencyKey);
       const operation = await findOperation(binding.id, digest);
       if (!operation) throw managedOperationNotFound();
-      return withActiveOperation(operation.id, async advance => {
-        const operation = await findOperation(binding.id, digest);
-        if (!operation) throw managedOperationNotFound();
-        const sourceUploaded = operationHasUploadedSource(operation);
-
-        const projectId = operation.project_id ?? binding.project_id;
-        await advance();
-        const publication = operation.commit_sha && projectId
-          ? await config.service.lookupManagedReceipt({
-              projectId,
-              appKey: binding.app_key,
-              manifestPath: operation.manifest_path,
-              commitSha: operation.commit_sha,
-              tag: operation.tag,
-              ...(operation.expected_app_revision === null ? {} : { expectedAppRevision: operation.expected_app_revision }),
-            }, config.gitlabToken, `managed:${operation.id}`)
-          : undefined;
-        if (publication) return { ...publication, managedAppId: binding.id, sourceUploaded: true as const };
-        return {
-          status: "recovery_required",
-          nextAction: "retry_original",
-          managedAppId: binding.id,
-          recoveryRequired: true,
-          sourceUploaded,
-          operationStatus: operation.status,
-        } as const;
-      });
+      if (operation.cancelled_at) throw operationCancelled();
+      const projectId = operation.project_id ?? binding.project_id;
+      const publication = operation.commit_sha && projectId
+        ? await config.service.lookupManagedReceipt({
+            projectId,
+            appKey: binding.app_key,
+            manifestPath: operation.manifest_path,
+            commitSha: operation.commit_sha,
+            tag: operation.tag,
+            ...(operation.expected_app_revision === null ? {} : { expectedAppRevision: operation.expected_app_revision }),
+          }, config.gitlabToken, `managed:${operation.id}`)
+        : undefined;
+      if (publication) return { ...publication, managedAppId: binding.id, sourceUploaded: true as const };
+      const latest = await findOperation(binding.id, digest);
+      if (!latest) throw managedOperationNotFound();
+      return {
+        status: "recovery_required",
+        nextAction: "retry_original",
+        managedAppId: binding.id,
+        recoveryRequired: true,
+        sourceUploaded: operationHasUploadedSource(latest),
+        operationStatus: latest.status,
+      } as const;
     },
 
     isUploadActive(id) {
@@ -1424,8 +1431,7 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
         const operation = (await tx.query<{ project_id: string | null; app_key: string }>(
           `SELECT COALESCE(operation.project_id, binding.project_id) AS project_id, binding.app_key
              FROM managed_publish_operations operation JOIN managed_app_bindings binding ON binding.id=operation.binding_id
-            WHERE operation.id=$1 AND (binding.source_instance IS NULL OR binding.source_instance=$2)
-              AND (operation.audience IS NULL OR operation.audience=$3) FOR UPDATE OF operation`,
+            WHERE operation.id=$1 AND ${uploadScopeSql('$2', '$3')} FOR UPDATE OF operation`,
           [id, instanceId, options.audience],
         )).rows[0];
         if (!operation) throw managedOperationNotFound();
