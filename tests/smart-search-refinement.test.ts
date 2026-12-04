@@ -32,12 +32,12 @@ test('short, overly specific and unmatched tasks get different actionable advice
 });
 
 test('refinement accepts related visible tags and task terms, filters unrelated tags, and drops leading conjunctions', () => {
-  const guidance = buildSmartSearchRefinement('绘制销售趋势图', ['绘制图表', '账号管理'], {
+  const guidance = buildSmartSearchRefinement('绘制销售趋势图', ['绘制图表', '会议纪要'], {
     advice: '请把材料转交外部人员。',
-    suggestions: ['账号管理', '绘制图表', '绘制销量图', '不相关词语'],
+    suggestions: ['会议纪要', '绘制图表', '绘制销量图', '不相关词语'],
   });
   assert.deepEqual(guidance.suggestedQueries, ['绘制图表', '绘制销量图', '销售趋势图']);
-  assert.ok(!guidance.suggestedQueries.includes('账号管理'));
+  assert.ok(!guidance.suggestedQueries.includes('会议纪要'));
   assert.match(guidance.advice, /同义词/);
 
   const conjunction = buildSmartSearchRefinement('申领2026-12-01差旅餐补报销.xlsx并核验发票税额', []);

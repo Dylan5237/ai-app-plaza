@@ -26,26 +26,33 @@ export function appAccessPredicate(viewer = 'NULL::uuid', management = false, al
         WHERE g.enabled=true AND g.id=ANY(p.group_ids) AND gm.user_id=${viewer}))))`;
 }
 
-/** Management reads unmarked legacy publications only when their catalog record matches this instance and audience. */
+/** Management reads unmarked legacy publications only when their catalog record matches this instance and audience without cross-instance collisions. */
 export function publicationScopeSql(instance: string | undefined, audience: string | undefined): string {
   const explicit: string[] = [];
   const legacyNullOk: string[] = [];
   const catalogMatch: string[] = [];
+  const conflict: string[] = [];
   if (instance) {
     explicit.push(`publications.source_instance=${instance}`);
     legacyNullOk.push(`(publications.source_instance IS NULL OR publications.source_instance=${instance})`);
     catalogMatch.push(`a.instance_id=${instance}`);
+    conflict.push(`(publications.source_instance IS NULL AND a2.instance_id<>${instance})`);
   }
   if (audience) {
     explicit.push(`publications.audience=${audience}`);
     legacyNullOk.push(`(publications.audience IS NULL OR publications.audience=${audience})`);
     catalogMatch.push(`s.audience=${audience}`);
+    conflict.push(`(publications.audience IS NULL AND ${instance ? `a2.instance_id=${instance} AND ` : ''}s2.audience IS DISTINCT FROM ${audience})`);
   }
   if (!explicit.length) return 'true';
   return `((${explicit.join(' AND ')}) OR (${legacyNullOk.join(' AND ')} AND EXISTS (
     SELECT 1 FROM catalog_apps a JOIN published_snapshots s ON s.id=a.current_snapshot_id
     WHERE a.project_id=publications.submission->>'projectId' AND a.app_key=publications.submission->>'appKey'
       AND ${catalogMatch.join(' AND ')}
+  ) AND NOT EXISTS (
+    SELECT 1 FROM catalog_apps a2 LEFT JOIN published_snapshots s2 ON s2.id=a2.current_snapshot_id
+    WHERE a2.project_id=publications.submission->>'projectId' AND a2.app_key=publications.submission->>'appKey'
+      AND (${conflict.join(' OR ')})
   )))`;
 }
 

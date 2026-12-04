@@ -215,7 +215,7 @@ test('management scope covers publications, protected uploads and unbound operat
   await h.db.query("INSERT INTO plaza_identities(id,source,subject,name,verified_at) VALUES($1,'tiangong','scope-test','测试作者',now())", [owner]);
   await h.db.transaction(tx => initializePrivateApplication(tx, privateApp.appId, owner));
   await h.db.query('UPDATE catalog_apps SET instance_id=$1 WHERE id=ANY($2::uuid[])', [instance, [privateApp.appId, otherApp.appId]]);
-  const candidates = [];
+  const candidates: string[] = [];
   for (const [source, audience, projectId, appKey] of [
     [elsewhere, h.config.audience, null, 'scope-other-source'],
     [instance, otherAudience, null, 'scope-other-audience'],
@@ -279,6 +279,29 @@ test('management scope covers publications, protected uploads and unbound operat
     assert.equal((await request(`publications/${unmarkedPub}/cancel`, instanceApp, 'POST')).statusCode, 404);
     assert.equal((await request(`uploads/${unmarkedOp}/cancel`, instanceApp, 'POST')).statusCode, 404);
     assert.equal((await request('pending?query=legacy-unmarked', instanceApp)).json().total, 0);
+  }
+
+  // Cross-instance identical (project_id, app_key) collisions also fail closed for unmarked historical rows.
+  const collidingAppId = randomUUID(), collidingSnapshotId = randomUUID();
+  await h.db.transaction(async tx => {
+    await tx.query(`INSERT INTO catalog_apps (id, instance_id, project_id, app_key, revision, created_at, updated_at)
+      VALUES ($1, $2, '72', $3, 1, now(), now())`, [collidingAppId, elsewhere, otherApp.source.appKey]);
+    await tx.query(`INSERT INTO published_snapshots (id, app_id, commit_sha, manifest_path, tag, digest, audience, version,
+      manifest, documents, search_text, project_url, source_created_at, created_at)
+      VALUES ($1, $2, $3, 'ai-app.json', 'v1.0.0', $4, $5, '1.0.0', $6::jsonb, '{}'::jsonb, 'collision fixture', $7, now(), now())`,
+    [collidingSnapshotId, collidingAppId, SHA, 'e'.repeat(64), otherAudience, JSON.stringify(otherApp.source), `${elsewhere}/group/app`]);
+    await tx.query('UPDATE catalog_apps SET current_snapshot_id=$2 WHERE id=$1', [collidingAppId, collidingSnapshotId]);
+  });
+  const remoteOther = await createApp({ ...h.config, gitlabUrl: elsewhere, audience: otherAudience }, h.db);
+  t.after(() => remoteOther.app.close());
+  for (const collidingInstance of [different.app, remoteOther.app]) {
+    assert.equal((await request(`publications/${original}`, collidingInstance)).statusCode, 404);
+    assert.equal((await request(`publications/${original}/cancel`, collidingInstance, 'POST')).statusCode, 404);
+    assert.equal((await request(`uploads/${candidates[3]}/cancel`, collidingInstance, 'POST')).statusCode, 404);
+    assert.equal((await request('uploads', collidingInstance)).json().items.some((item: any) => item.id === candidates[3]), false);
+    const pendingIds = (await request('pending', collidingInstance)).json().items.map((item: any) => item.id);
+    assert.equal(pendingIds.includes(original), false);
+    assert.equal(pendingIds.includes(candidates[3]), false);
   }
 });
 

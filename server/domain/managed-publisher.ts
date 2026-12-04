@@ -210,11 +210,17 @@ export const uploadHasPublicationSql = `operation.publication_id IS NOT NULL OR 
 export function uploadScopeSql(instance: string, audience: string): string {
   const appMatch = `a.instance_id=${instance}
     AND a.project_id=COALESCE(operation.project_id, binding.project_id) AND a.app_key=binding.app_key`;
+  const sameKey = `(a2.id=binding.public_app_id OR (a2.project_id=COALESCE(operation.project_id, binding.project_id) AND a2.app_key=binding.app_key))`;
   return `((binding.source_instance=${instance} AND operation.audience=${audience})
     OR ((binding.source_instance IS NULL OR binding.source_instance=${instance})
       AND (operation.audience IS NULL OR operation.audience=${audience})
       AND EXISTS (SELECT 1 FROM catalog_apps a JOIN published_snapshots s ON s.id=a.current_snapshot_id
-        WHERE ${appMatch} AND s.audience=${audience})))`;
+        WHERE ${appMatch} AND s.audience=${audience})
+      AND NOT EXISTS (SELECT 1 FROM catalog_apps a2 LEFT JOIN published_snapshots s2 ON s2.id=a2.current_snapshot_id
+        WHERE ${sameKey} AND (
+          (binding.source_instance IS NULL AND a2.instance_id<>${instance})
+          OR (operation.audience IS NULL AND a2.instance_id=${instance} AND s2.audience IS DISTINCT FROM ${audience})
+        ))))`;
 }
 export function uploadVisibilitySql(instance: string, audience: string, actor?: string): string {
   const appMatch = `a.instance_id=${instance}

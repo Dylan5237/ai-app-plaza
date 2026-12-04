@@ -1535,7 +1535,9 @@ export function createService(config: ServiceConfig): PlazaService {
     async managementCancelPublication(id, viewerId) {
       return config.db.transaction(async tx => {
         const record = (await tx.query<PublicationRecord & { expired: boolean }>(
-          'SELECT *, expires_at <= now() AS expired FROM publications WHERE id=$1 FOR UPDATE', [id],
+          `SELECT *, expires_at <= now() AS expired FROM publications
+            WHERE id=$1 AND ${publicationScopeSql('$2', '$3')} FOR UPDATE`,
+          [id, instanceId, config.audience],
         )).rows[0];
         if (!record || !hasPublicationOrigin(record)) throw notFound();
         const input = getInput(record);
