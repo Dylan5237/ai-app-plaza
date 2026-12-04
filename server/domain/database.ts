@@ -140,6 +140,7 @@ const MIGRATIONS = [
     UNIQUE (binding_id, idempotency_digest)
   )`,
   `ALTER TABLE managed_publish_operations ADD COLUMN IF NOT EXISTS publication_id uuid REFERENCES publications(id)`,
+  `ALTER TABLE managed_publish_operations ADD COLUMN IF NOT EXISTS cancelled_at timestamptz`,
   `ALTER TABLE managed_publish_operations ADD COLUMN IF NOT EXISTS operation_kind text NOT NULL DEFAULT 'full_source' CHECK (operation_kind IN ('full_source', 'metadata_patch'))`,
   `CREATE TABLE IF NOT EXISTS catalog_app_lifecycle (
     app_id uuid PRIMARY KEY REFERENCES catalog_apps(id),

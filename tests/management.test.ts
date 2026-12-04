@@ -8,6 +8,7 @@ import { createApp } from '../server/app.js';
 import { loadConfig, type Config } from '../server/config.js';
 import { openDatabase } from '../server/domain/database.js';
 import { DEFAULT_TAG, SHA, SHA2, TOKEN, manifest, startGitLabFixture } from './helpers/gitlab-fixture.js';
+import { seedTagCatalog } from './helpers/tag-catalog.js';
 
 async function startManagementHarness(localManagement: boolean) {
   const probe = createServer();
@@ -164,8 +165,45 @@ test('local management reads safe publications and placeholders, and reuses auth
     { appKey: 'placeholder-app', version: 'v0.1.0', status: 'prepared' },
   ]);
   for (const marker of [...privateMarkers, 'private-branch-marker', 'linked-binding-secret-marker']) assert.ok(!uploads.body.includes(marker));
+  const pendingUpload = await request('GET', '/api/management/pending?kind=upload&status=uploading');
+  assert.equal(pendingUpload.statusCode, 200, pendingUpload.body);
+  assert.equal(pendingUpload.json().items[0].capabilities.canCancel, false);
+  assert.equal((await request('POST', `/api/management/uploads/${pendingUpload.json().items[0].id}/cancel`)).json().error.code, 'MANAGED_PUBLISH_DISABLED');
 
   assert.ok(h.gitlab.state.requests.every((entry: any) => entry.method === 'GET' || entry.method === 'HEAD'));
+});
+
+test('management sorts globally by displayed update time or name and preserves public latest ordering', async t => {
+  const h = await startManagementHarness(true); t.after(() => h.close());
+  const seeds = await Promise.all([1, 2, 3].map(index => seedTagCatalog(h.db, h.config.audience, [], index)));
+  const fixtures = [
+    { name: 'alpha', updated: '2026-02-03T00:00:00Z', snapshot: '2026-03-02T00:00:00Z' },
+    { name: 'Beta', updated: '2026-02-01T00:00:00Z', snapshot: '2026-03-03T00:00:00Z' },
+    { name: 'Alpha', updated: '2026-02-03T00:00:00Z', snapshot: '2026-03-01T00:00:00Z' },
+  ];
+  for (const [index, seed] of seeds.entries()) {
+    const { name, updated, snapshot } = fixtures[index]!;
+    await h.db.query('UPDATE catalog_apps SET updated_at=$2 WHERE id=$1', [seed.appId, updated]);
+    await h.db.query("UPDATE published_snapshots SET manifest=jsonb_set(manifest, '{name}', to_jsonb($2::text)), created_at=$3 WHERE id=$1",
+      [seed.snapshotId, name, snapshot]);
+  }
+  const alphas = [seeds[0]!.appId, seeds[2]!.appId].sort();
+  const beta = seeds[1]!.appId;
+  const get = (url: string) => h.app.inject({ url, headers: headers(h) });
+  for (const [sort, ids] of Object.entries({
+    default: [...alphas, beta], updated_desc: [...alphas, beta], updated_asc: [beta, ...alphas],
+    name_asc: [...alphas, beta], name_desc: [beta, ...alphas],
+  })) {
+    const paged = await Promise.all([1, 2, 3].map(page => get(`/api/management/apps?pageSize=1&page=${page}${sort === 'default' ? '' : `&sort=${sort}`}`)));
+    assert.ok(paged.every(result => result.statusCode === 200), sort);
+    assert.deepEqual(paged.map(result => result.json().items[0].id), ids, sort);
+    assert.equal(paged[ids.indexOf(beta)]!.json().items[0].updatedAt, '2026-02-01T00:00:00.000Z');
+  }
+  assert.equal((await get('/api/management/apps?sort=updated')).statusCode, 400);
+  assert.equal((await get('/api/apps?sort=updated_desc')).statusCode, 400);
+  const publicLatest = await get('/api/apps?sort=updated');
+  assert.deepEqual(publicLatest.json().items.map((item: any) => item.id), [beta, seeds[0]!.appId, seeds[2]!.appId]);
+  assert.equal(publicLatest.json().items[0].updatedAt, '2026-03-03T00:00:00.000Z');
 });
 
 test('management publication and upload lists paginate with validated page sizes', async t => {

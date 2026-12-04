@@ -5,13 +5,24 @@ import ToolDirectory from './ToolDirectory.vue'
 import ApplicationMetadataEditor from '../components/ApplicationMetadataEditor.vue'
 import ManagementList from '../components/ManagementList.vue'
 import ApplicationAccessDialog from '../components/ApplicationAccessDialog.vue'
-const listState = reactive({ view: 'apps', query: '', status: 'all', page: 1, pageSize: 5 })
+const listState = reactive({ view: 'apps', query: '', status: 'all', kind: 'all', sort: 'updated_desc', pendingSort: 'updated_desc', page: 1, pageSize: 5 })
 const managementEnabled = ref(false)
 const managementMode = ref('disabled')
 const editorAppId = ref('')
+const editorPublicationId = ref('')
 const accessAppId = ref('')
+const accessSection = ref('sharing')
 const list = ref(null)
-function saved(publicationId, openPublication) { editorAppId.value = ''; openPublication(publicationId) }
+const access = ref(null)
+function closeEditor() { editorAppId.value = ''; editorPublicationId.value = '' }
+function saved(result, openPublication) {
+  closeEditor()
+  openPublication(typeof result === 'string' ? result : result.publicationId)
+}
+function openAccess(appId, section = 'sharing') {
+  accessSection.value = section
+  accessAppId.value = appId
+}
 onMounted(async () => {
   try {
     const health = await apiRequest('/api/health')
@@ -25,9 +36,19 @@ onMounted(async () => {
   <div class="management-shell">
     <ToolDirectory management :management-enabled="managementEnabled">
       <template #management="{ openApp, openUpdate, openPublication, openCreate }">
-        <ManagementList ref="list" :state="listState" :management-enabled="managementEnabled" :management-mode="managementMode" @open-access="accessAppId = $event" @open-editor="editorAppId = $event" @open-create="openCreate()" @open-app="openApp" @open-update="openUpdate" @open-publication="openPublication" />
-        <ApplicationMetadataEditor :app-id="editorAppId" @close="editorAppId = ''" @saved="saved($event, openPublication)" />
-        <ApplicationAccessDialog :app-id="accessAppId" @close="accessAppId = ''" />
+        <ManagementList
+          ref="list" :state="listState" :management-enabled="managementEnabled" :management-mode="managementMode"
+          :transfer-decision="access?.transferDecision"
+          @open-access="openAccess" @open-transfer="openAccess($event, 'transfer')"
+          @decide-transfer="(row, action) => access?.decideTransfer(row, action)"
+          @open-editor="editorAppId = $event" @edit-publication="editorPublicationId = $event"
+          @open-create="openCreate()" @open-app="openApp" @open-update="openUpdate" @open-publication="openPublication"
+        />
+        <ApplicationMetadataEditor
+          :app-id="editorAppId" :publication-id="editorPublicationId" management
+          @close="closeEditor" @saved="saved($event, openPublication)"
+        />
+        <ApplicationAccessDialog ref="access" :app-id="accessAppId" :initial-section="accessSection" @close="accessAppId = ''" @saved="list?.reload()" />
       </template>
     </ToolDirectory>
   </div>

@@ -142,8 +142,9 @@ export interface PlazaService {
   managementPublication(id: string, viewerId?: string): Promise<PublicationView>;
   managementConfirm(id: string, confirmation: { revision: number; digest: string }, viewerId?: string): Promise<PublicationView>;
   managementRetry(id: string, viewerId?: string): Promise<PublicationView>;
+  managementCancelPublication(id: string, viewerId?: string): Promise<{ cancelled: true; status: 'cancelled' }>;
   changeLifecycle(id: string, action: AppLifecycleAction, expectedAppRevision: number, expectedLifecycleRevision: number, viewerId?: string): Promise<AppLifecycleChange>;
-  list(options?: { query?: string; tags?: string[]; page?: number; pageSize?: number; includeHidden?: boolean; lifecycleStatus?: AppLifecycleStatus | 'all'; usage?: CatalogUsage; sort?: 'updated'; viewerId?: string; management?: boolean }): Promise<{ items: AppView[]; total: number; page: number; pageSize: number; tags: string[]; usageCounts: { platform: number; agent: number } }>;
+  list(options?: { query?: string; tags?: string[]; page?: number; pageSize?: number; includeHidden?: boolean; lifecycleStatus?: AppLifecycleStatus | 'all'; usage?: CatalogUsage; sort?: 'updated'; managementSort?: 'updated_desc' | 'updated_asc' | 'name_asc' | 'name_desc'; viewerId?: string; management?: boolean }): Promise<{ items: AppView[]; total: number; page: number; pageSize: number; tags: string[]; usageCounts: { platform: number; agent: number } }>;
   random(exclude?: string[], viewerId?: string): Promise<{ items: AppView[]; allShown: boolean }>;
   smartSearch(query: string, viewerId?: string): Promise<{ mode: 'ai' | 'basic'; items: AppView[]; matches: Record<string, string[]>; reasons: Record<string, string>; question: string | null; emptyGuidance?: SmartSearchEmptyGuidance }>;
   app(id: string, options?: { includeHidden?: boolean; viewerId?: string; management?: boolean }): Promise<AppView>;
@@ -1491,6 +1492,42 @@ export function createService(config: ServiceConfig): PlazaService {
       return retryPublication(await loadManagementPublication(id, true), 'management', viewerId);
     },
 
+    async managementCancelPublication(id, viewerId) {
+      return config.db.transaction(async tx => {
+        const record = (await tx.query<PublicationRecord & { expired: boolean }>(
+          'SELECT *, expires_at <= now() AS expired FROM publications WHERE id=$1 FOR UPDATE', [id],
+        )).rows[0];
+        if (!record) throw notFound();
+        await authorizePublication(tx, record, viewerId);
+        const claim = (await tx.query<{ user_id: string }>(
+          'SELECT user_id FROM plaza_publication_actors WHERE publication_id=$1', [id],
+        )).rows[0];
+        if (viewerId) {
+          const input = getInput(record);
+          const app = await findAppByKey(tx, validateProjectId(input.projectId), input.appKey);
+          if (!app && claim?.user_id !== viewerId) throw notFound();
+        } else if (claim) {
+          throw notFound();
+        }
+        if (record.status === 'cancelled') throw new DomainError(409, 'PUBLICATION_CANCELLED', '该发布候选已取消。');
+        if (record.status === 'registered' || record.confirmed_at || (await tx.query(
+          'SELECT 1 FROM plaza_publication_confirm_claims WHERE publication_id=$1 AND expires_at > now() LIMIT 1', [id],
+        )).rows.length) {
+          throw new DomainError(409, 'PUBLICATION_CONFIRMATION_STARTED', '该发布候选已开始确认或已收录，不能取消。');
+        }
+        if (record.status === 'checking' && !record.expired) {
+          throw new DomainError(409, 'PUBLICATION_CHECKING_ACTIVE', '来源核验仍在执行中，暂不能取消。');
+        }
+        await tx.query(`UPDATE publications SET status='cancelled', next_action='complete', token_ciphertext=NULL,
+          token_iv=NULL, token_auth_tag=NULL, updated_at=now() WHERE id=$1`, [id]);
+        await tx.query('DELETE FROM plaza_publication_confirm_claims WHERE publication_id=$1 AND expires_at <= now()', [id]);
+        await appendBusinessFact(tx, 'publications', id, config.analytics, 'publication_state_changed', {
+          publicationId: id, fromState: record.status, toState: 'cancelled',
+        });
+        return { cancelled: true, status: 'cancelled' };
+      });
+    },
+
     changeLifecycle(id, action, expectedAppRevision, expectedLifecycleRevision, viewerId) {
       return changeAppLifecycle(config.db, {
         appId: id,
@@ -1572,14 +1609,22 @@ export function createService(config: ServiceConfig): PlazaService {
       const limitParam = `$${itemParams.length - 1}`;
       const offsetParam = `$${itemParams.length}`;
       const usageOrder = usage === undefined ? '' : `CASE WHEN ${HAS_WEB_ENTRY} THEN 0 ELSE 1 END, `;
-      const order = options.sort === 'updated' ? 's.created_at DESC, ' : usageOrder;
+      const managementOrder = {
+        updated_desc: "a.updated_at DESC, lower(s.manifest->>'name') ASC, a.id ASC",
+        updated_asc: "a.updated_at ASC, lower(s.manifest->>'name') ASC, a.id ASC",
+        name_asc: "lower(s.manifest->>'name') ASC, a.updated_at DESC, a.id ASC",
+        name_desc: "lower(s.manifest->>'name') DESC, a.updated_at DESC, a.id ASC",
+      } as const;
+      const publicCardSort = !options.managementSort && options.sort === 'updated';
+      const order = options.managementSort ? managementOrder[options.managementSort]
+        : `${publicCardSort ? 's.created_at DESC, ' : usageOrder}lower(s.manifest->>'name'), a.id`;
       const itemResult = await config.db.query<AppRecord>(
-        `${APP_SELECT} WHERE ${where} ORDER BY ${order}lower(s.manifest->>'name'), a.id LIMIT ${limitParam} OFFSET ${offsetParam}`,
+        `${APP_SELECT} WHERE ${where} ORDER BY ${order} LIMIT ${limitParam} OFFSET ${offsetParam}`,
         itemParams,
       );
       return {
         items: await attachVisibilities(
-          itemResult.rows.map((row) => options.sort === 'updated' ? publicCard(row) : appView(row, false)),
+          itemResult.rows.map((row) => publicCardSort ? publicCard(row) : appView(row, false)),
           options.viewerId,
         ),
         total,

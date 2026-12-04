@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { apiRequest } from '../lib/api.js'
 import { identity } from '../lib/identity.js'
+import { publicPath } from '../lib/public-path.js'
 
 const props = defineProps({ mode: { type: String, default: 'governance' } })
 const rows = ref([]), choices = ref([]), loading = ref(false), busy = ref(false), error = ref(''), notice = ref('')
@@ -97,6 +98,7 @@ onMounted(load)
 <template>
   <main class="administration-center">
     <header><div><h1>{{ title }}</h1><p>{{ mode === 'governance' ? '为应用直接指定负责人；原公开范围与应用 ID 保持不变，不按显示姓名自动认领。' : mode === 'administrators' ? '平台管理与应用维护分别授权。普通管理员可查看看板和治理清单，超级管理员还可配置管理员与名册。' : '接受前负责人不变；在这里接受、拒绝或取消交接请求。' }}</p></div></header>
+    <p v-if="mode === 'transfers'" class="center-note">应用交接已迁入「我的应用」的单个应用管理操作中。 <a :href="publicPath('/admin')">回到我的应用</a></p>
     <el-alert v-if="error && !selected" :title="error" type="error" :closable="false" show-icon />
     <p v-if="notice && !selected" role="status">{{ notice }}</p>
     <div class="center-tools"><el-button :disabled="loading || busy" @click="load">刷新</el-button><el-button v-if="uncertain" type="primary" :loading="busy" @click="write()">核对并重试原操作</el-button></div>
