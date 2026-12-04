@@ -81,5 +81,9 @@ export function registerApplicationAccess(app: FastifyInstance, db: Database, au
     const { confirmed: _, ...input } = mutation.extend({ status: z.enum(['open', 'done']) }).strict().parse(request.body);
     return setSmartSearchRequestStatus(db, actorId, { id: id(request.params), ...input });
   });
-  app.get('/api/access/author-stats', async request => authorAppStats(db, analytics, await user(request)));
+  app.get('/api/access/author-stats', async request => {
+    const actorId = await user(request);
+    const { period } = z.object({ period: z.enum(['7d', '30d', '90d']).default('30d') }).parse(request.query);
+    return authorAppStats(db, analytics, actorId, period);
+  });
 }

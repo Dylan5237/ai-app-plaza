@@ -1,39 +1,85 @@
 import type { Database } from './database.js';
 import type { Config } from '../config.js';
 
-/** Per-app discovery and usage counts for apps the viewer owns or maintains.
- *  Offline (下架) apps keep their history so authors do not lose the last 30 days;
- *  deleted apps are excluded. Usages follow the shared heat_counted 30-minute
- *  dedup window marked at ingest — the same basis as the operations dashboard. */
-export async function authorAppStats(db: Database, settings: Config['analytics'], viewerId: string) {
-  if (!settings) return { status: 'unavailable' as const, reason: '统计采集未启用' };
-  const apps = (await db.query(`SELECT a.id, s.manifest->>'name' AS name
-    FROM catalog_apps a
-    JOIN published_snapshots s ON s.id = a.current_snapshot_id
-    LEFT JOIN catalog_app_lifecycle l ON l.app_id = a.id
-    LEFT JOIN plaza_app_access p ON p.app_id = a.id
-    WHERE (p.owner_id=$1 OR $1=ANY(p.maintainer_ids)) AND COALESCE(l.status,'published') <> 'deleted'
-    ORDER BY s.manifest->>'name', a.id`, [viewerId])).rows;
-  if (!apps.length) return { status: 'available' as const, rangeDays: 30, items: [] };
-  const stats = new Map(apps.map(app => [app.id, { exposed: 0, detailSessions: new Set<string>(), usages: 0, shares: 0 }]));
-  const rows = (await db.query(`SELECT app_id, event_name, session_id, heat_counted, attributes FROM analytics_events
-    WHERE environment=$1 AND site_instance_id=$2 AND effective_at >= now() - interval '30 days'
-      AND app_id=ANY($3::uuid[]) AND attributes->>'pageContext' IN ('catalog','random','search','detail')
-      AND COALESCE(attributes->>'entryContext','') NOT IN ('management','after_publication')`,
-    [settings.environment, settings.siteInstanceId, apps.map(app => app.id)])).rows;
-  for (const row of rows) {
-    const stat = stats.get(row.app_id);
-    if (!stat) continue;
-    const attributes = row.attributes ?? {};
-    if (row.event_name === 'app_card_exposed') stat.exposed++;
-    else if (row.event_name === 'app_detail_viewed') stat.detailSessions.add(row.session_id);
-    else if (row.event_name === 'app_share_link_copied') stat.shares++;
-    else if (row.heat_counted && ((row.event_name === 'app_entry_clicked' && attributes.entryKind === 'web')
-      || (row.event_name === 'prompt_copy_result' && attributes.promptPurpose === 'usage' && attributes.result === 'success'))) stat.usages++;
+type AuthorStatsPeriod = '7d' | '30d' | '90d';
+type Activity = { exposed: number; detailSessions: number; usages: number; shares: number };
+type Day = Activity & { day: string };
+type App = Activity & { id: string; name: string; lifecycleStatus: 'published' | 'offline' };
+
+const dayMs = 86_400_000;
+const beijingDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
+
+/** Aggregate all managed apps from one snapshot of the access and analytics tables. */
+export async function authorAppStats(db: Database, settings: Config['analytics'], viewerId: string,
+  period: AuthorStatsPeriod = '30d', now = new Date()) {
+  const rangeDays = Number.parseInt(period, 10);
+  const start = new Date(now.getTime() - rangeDays * dayMs).toISOString();
+  const end = now.toISOString();
+  const range = { period, rangeDays, start, end };
+  if (!settings) return { status: 'unavailable' as const, reason: '统计采集未启用', ...range };
+
+  // The same qualified events feed the interval, daily and per-app counts.
+  // Detail sessions have to be deduplicated independently at each level.
+  const { rows: [counts] } = await db.query<{
+    items: App[]; days: Day[]; exposed: string; detailSessions: string; usages: string; shares: string;
+  }>(`WITH managed_apps AS (
+      SELECT a.id, s.manifest->>'name' AS name, COALESCE(l.status, 'published') AS "lifecycleStatus"
+      FROM catalog_apps a
+      JOIN published_snapshots s ON s.id = a.current_snapshot_id
+      JOIN plaza_app_access p ON p.app_id = a.id
+      LEFT JOIN catalog_app_lifecycle l ON l.app_id = a.id
+      WHERE (p.owner_id = $1 OR $1 = ANY(p.maintainer_ids)) AND COALESCE(l.status, 'published') <> 'deleted'
+    ), events AS (
+      SELECT e.app_id, to_char(e.effective_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS day,
+        e.event_name, e.session_id,
+        e.heat_counted AND ((e.event_name = 'app_entry_clicked' AND e.attributes->>'entryKind' = 'web')
+          OR (e.event_name = 'prompt_copy_result' AND e.attributes->>'promptPurpose' = 'usage' AND e.attributes->>'result' = 'success')) AS usage
+      FROM analytics_events e JOIN managed_apps a ON a.id = e.app_id
+      WHERE e.environment = $2 AND e.site_instance_id = $3
+        AND e.effective_at >= $4::timestamptz AND e.effective_at < $5::timestamptz
+        AND e.event_name IN ('app_card_exposed', 'app_detail_viewed', 'app_entry_clicked', 'prompt_copy_result', 'app_share_link_copied')
+        AND e.attributes->>'pageContext' IN ('catalog', 'random', 'search', 'detail')
+        AND COALESCE(e.attributes->>'entryContext', '') NOT IN ('management', 'after_publication')
+    ), activity AS (
+      SELECT app_id, day,
+        COUNT(*) FILTER (WHERE event_name = 'app_card_exposed') AS exposed,
+        COUNT(DISTINCT session_id) FILTER (WHERE event_name = 'app_detail_viewed') AS "detailSessions",
+        COUNT(*) FILTER (WHERE usage) AS usages,
+        COUNT(*) FILTER (WHERE event_name = 'app_share_link_copied') AS shares
+      FROM events GROUP BY GROUPING SETS ((app_id), (day), ())
+    ), item_counts AS (
+      SELECT a.*, COALESCE(c.exposed, 0) AS exposed, COALESCE(c."detailSessions", 0) AS "detailSessions",
+        COALESCE(c.usages, 0) AS usages, COALESCE(c.shares, 0) AS shares
+      FROM managed_apps a LEFT JOIN activity c ON c.app_id = a.id
+    )
+    SELECT exposed, "detailSessions", usages, shares,
+      COALESCE((SELECT jsonb_agg(i ORDER BY i.name, i.id) FROM item_counts i), '[]') AS items,
+      COALESCE((SELECT jsonb_agg(to_jsonb(d) - 'app_id' ORDER BY d.day) FROM activity d WHERE d.day IS NOT NULL), '[]') AS days
+    FROM activity WHERE app_id IS NULL AND day IS NULL`,
+  [viewerId, settings.environment, settings.siteInstanceId, start, end]);
+
+  const byDay = new Map(counts.days.map(day => [day.day, day]));
+  const firstDay = Date.parse(beijingDay.format(new Date(start)));
+  const lastDay = Date.parse(beijingDay.format(new Date(now.getTime() - 1)));
+  const days: Day[] = [];
+  for (let time = firstDay; time <= lastDay; time += dayMs) {
+    const day = new Date(time).toISOString().slice(0, 10);
+    days.push(byDay.get(day) ?? { day, exposed: 0, detailSessions: 0, usages: 0, shares: 0 });
   }
+
   return {
     status: 'available' as const,
-    rangeDays: 30,
-    items: apps.map(app => ({ id: app.id, name: app.name, exposed: stats.get(app.id)!.exposed, detailSessions: stats.get(app.id)!.detailSessions.size, usages: stats.get(app.id)!.usages, shares: stats.get(app.id)!.shares })),
+    ...range,
+    summary: {
+      totalAppCount: counts.items.length,
+      activeAppCount: counts.items.filter(item => item.exposed || item.detailSessions || item.usages || item.shares).length,
+      zeroExposureAppCount: counts.items.filter(item => item.exposed === 0).length,
+      totalExposed: Number(counts.exposed),
+      distinctDetailSessions: Number(counts.detailSessions),
+      totalUsages: Number(counts.usages),
+      totalShares: Number(counts.shares),
+    },
+    days,
+    items: counts.items,
   };
 }

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import IdentityBar from './IdentityBar.vue'
 import PlazaIcon from './PlazaIcon.vue'
 import { identity } from '../lib/identity.js'
@@ -19,7 +19,7 @@ const fallbackActive = path === '/admin'
     : space === 'groups'
       ? 'groups'
       : space === 'transfers'
-        ? 'handover'
+        ? 'mine'
         : space === 'governance'
           ? 'governance'
           : space === 'operations'
@@ -34,7 +34,11 @@ const fallbackActive = path === '/admin'
 const active = computed(() => props.active || fallbackActive)
 // Administration entries share one scenario and are not everyday destinations: they collapse
 // behind a single toggle so the rail fits without scrolling, and expand when one is active.
-const adminSectionOpen = ref(['dashboard', 'governance', 'groups', 'smart-search', 'admins'].includes(active.value))
+const ADMIN_ACTIVE_KEYS = ['dashboard', 'governance', 'groups', 'smart-search', 'admins']
+const adminSectionOpen = ref(ADMIN_ACTIVE_KEYS.includes(active.value))
+watch(active, value => {
+  if (ADMIN_ACTIVE_KEYS.includes(value)) adminSectionOpen.value = true
+})
 </script>
 
 <template>
@@ -66,9 +70,6 @@ const adminSectionOpen = ref(['dashboard', 'governance', 'groups', 'smart-search
       <a v-if="identity?.user" class="rail-item" :class="{ active: active === 'mine' }" :aria-current="active === 'mine' ? 'page' : undefined" :href="publicPath('/admin')">
         <PlazaIcon name="management" /><span>我的应用</span>
       </a>
-      <a v-if="identity?.user" class="rail-item" :class="{ active: active === 'handover' }" :aria-current="active === 'handover' ? 'page' : undefined" :href="publicPath('/?space=transfers')">
-        <PlazaIcon name="handover" /><span>应用交接</span>
-      </a>
       <a v-if="identity?.user" class="rail-item" :class="{ active: active === 'author-stats' }" :aria-current="active === 'author-stats' ? 'page' : undefined" :href="publicPath('/?space=author-stats')">
         <PlazaIcon name="operations" /><span>我的应用数据</span>
       </a>
@@ -84,7 +85,7 @@ const adminSectionOpen = ref(['dashboard', 'governance', 'groups', 'smart-search
           <a v-if="identity?.user?.administrator || identity?.user?.superAdministrator" class="rail-item" :class="{ active: active === 'governance' }" :aria-current="active === 'governance' ? 'page' : undefined" :href="publicPath('/?space=governance')">
             <PlazaIcon name="access" /><span>应用负责人</span>
           </a>
-          <button v-if="identity?.user?.identityAdmin" class="rail-item" :class="{ active: active === 'groups' }" type="button" @click="emit('groups')">
+          <button v-if="identity?.user?.identityAdmin" class="rail-item" :class="{ active: active === 'groups' }" :aria-current="active === 'groups' ? 'page' : undefined" type="button" data-testid="rail-groups" @click="emit('groups')">
             <PlazaIcon name="groups" /><span>成员与小组</span>
           </button>
           <a v-if="identity?.user?.superAdministrator" class="rail-item" :class="{ active: active === 'smart-search' }" :aria-current="active === 'smart-search' ? 'page' : undefined" :href="publicPath('/?space=smart-search')">

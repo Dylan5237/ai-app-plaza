@@ -40,6 +40,23 @@ test('application analytics require the current public or authorized browsing sc
   await h.db.query("UPDATE plaza_app_access SET scope='all',group_ids='{}' WHERE app_id=$1", [target.appId]);
   assert.equal((await send()).statusCode, 200, 'public app events remain anonymously accepted');
   assert.deepEqual(await counts(), [4, 4]);
+
+  const authorStats = (extra: Record<string, string> = {}, query = '') => h.app.inject({
+    method: 'GET', url: '/plaza/api/access/author-stats' + query, headers: h.headers(extra),
+  });
+  const ownerHeaders = { cookie: owner.cookie, 'x-plaza-portal-token': 'fixture-admin' };
+  assert.equal((await authorStats()).statusCode, 401);
+  const owned = await authorStats(ownerHeaders);
+  assert.equal(owned.statusCode, 200);
+  assert.equal(owned.json().period, '30d');
+  assert.deepEqual(owned.json().items.map((item: { id: string }) => item.id), [target.appId]);
+  assert.equal(owned.json().summary.totalUsages, 4, 'author stats use heat-counted events from the actual ingestion flow');
+  const browsable = await authorStats(memberHeaders, '?period=90d');
+  assert.equal(browsable.statusCode, 200);
+  assert.equal(browsable.json().rangeDays, 90);
+  assert.deepEqual(browsable.json().items, [], 'browsing grants do not grant author stats');
+  assert.equal((await authorStats(ownerHeaders, '?period=31d')).statusCode, 400);
+  assert.equal((await authorStats(ownerHeaders, '?period=7d&period=90d')).statusCode, 400);
 });
 
 test('application event versions come only from the current snapshot', async t => {
