@@ -219,7 +219,14 @@ test('smart search returns basic-mode results ranked by matched terms', async t 
 
   // A query with no usable keyword (single character) must not degenerate into an
   // unfiltered recency list presented as matches.
-  assert.deepEqual(await h.service.smartSearch('图'), { mode: 'basic', items: [], matches: {}, reasons: {}, question: null }, 'single-character queries return no fabricated matches');
+  const singleChar = await h.service.smartSearch('图');
+  assert.equal(singleChar.mode, 'basic', 'single-character queries stay in basic mode');
+  assert.deepEqual(singleChar.items, [], 'single-character queries return no fabricated matches');
+  assert.deepEqual(singleChar.matches, {});
+  assert.deepEqual(singleChar.reasons, {});
+  assert.equal(singleChar.question, null);
+  assert.ok(singleChar.emptyGuidance?.advice, 'single-character queries explain how to refine keywords');
+  assert.deepEqual(singleChar.emptyGuidance?.suggestedQueries, [], 'single-character queries do not invent fake matches');
   assert.deepEqual((await search('？？？')).body.items, [], 'punctuation-only queries return no fabricated matches');
 
   assert.equal((await fetch(`${h.origin}/api/apps/smart-search`)).status, 400);
