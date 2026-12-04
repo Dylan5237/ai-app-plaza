@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { QueryResultRow } from 'pg';
 import { createApp } from '../server/app.js';
 import { initializePrivateApplication } from '../server/domain/app-access.js';
+import { openDatabase, type Database } from '../server/domain/database.js';
+import { createPreviewAdministration } from '../server/domain/preview-administration.js';
 import { DEFAULT_TAG, manifest, SHA, TOKEN } from './helpers/gitlab-fixture.js';
 import { startIdentityHarness } from './helpers/identity-fixture.js';
 import { startManagementFixture } from './helpers/management-fixture.js';
@@ -33,6 +36,12 @@ test('pending list capabilities and publication cancellation share the state and
   assert.equal((await pending('?query=Local%20Fixture%20Author%20B&kind=publication')).total, 1);
   assert.equal((await pending('?kind=upload&status=preview_ready')).total, 0);
   assert.equal((await pending('?kind=upload&status=uploading')).items[0].id, upload);
+  await h.db.query('UPDATE managed_publish_operations SET publication_id=NULL WHERE publication_id=$1', [id]);
+  const reverseLinked = await pending('?query=fixture-first-upload');
+  assert.equal(reverseLinked.total, 1);
+  assert.equal(reverseLinked.counts.upload, 0);
+  assert.deepEqual(reverseLinked.items.map((item: any) => item.id), [id]);
+  assert.equal((await request('/api/management/uploads?query=fixture-first-upload')).json().total, 0);
   assert.equal((await request('/api/management/pending?sort=name_asc')).statusCode, 400);
   assert.equal((await request('/api/management/pending?kind=unknown')).statusCode, 400);
   assert.equal((await request('/api/management/pending?pageSize=101')).statusCode, 400);
@@ -70,6 +79,8 @@ test('pending list capabilities and publication cancellation share the state and
 
 test('upload cancellation rejects live and linked operations and prevents both recovery paths from reviving an old request', async t => {
   const h = await startManagementFixture(); t.after(h.close);
+  const peer = await createApp(h.config, h.db);
+  t.after(() => peer.app.close());
   const call = (url: string, method: 'GET' | 'POST' = 'GET') =>
     h.app.inject({ method, url, headers: { host: new URL(h.origin).host } });
   const source = { ...manifest(), appKey: 'cancel-upload-fixture' };
@@ -98,12 +109,13 @@ test('upload cancellation rejects live and linked operations and prevents both r
   const cancellation = `/api/management/uploads/${op.id}/cancel`;
   const setOld = () => h.db.query("UPDATE managed_publish_operations SET updated_at=now()-interval '3 minutes' WHERE id=$1", [op!.id]);
   await setOld();
-  const active = await call(cancellation, 'POST');
-  assert.equal(active.json().error.code, 'UPLOAD_IN_PROGRESS');
+  assert.equal(peer.managed!.isUploadActive(op.id), false);
+  await assert.rejects(peer.managed!.cancelUpload(op.id, { audience: h.config.audience }), { code: 'UPLOAD_IN_PROGRESS' });
   assert.equal((await call('/api/management/pending?kind=upload&query=cancel-upload-fixture')).json().items[0].inProgress, true);
   assert.ok(await submit instanceof Error);
   h.gitlab.state.delayMs = 0;
   assert.equal(h.managed.isUploadActive(op.id), false);
+  assert.equal((await h.db.query('SELECT active_lease_until FROM managed_publish_operations WHERE id=$1', [op.id])).rows[0].active_lease_until, null);
   assert.equal((await h.managed.receipt(publishKey, idempotencyKey)).status, 'recovery_required');
 
   const linked = (await h.db.query('SELECT id FROM managed_publish_operations WHERE publication_id=$1', [h.seeds.firstUpload.publicationId])).rows[0].id;
@@ -119,6 +131,86 @@ test('upload cancellation rejects live and linked operations and prevents both r
   assert.ok((await h.db.query('SELECT cancelled_at FROM managed_publish_operations WHERE id=$1', [op.id])).rows[0].cancelled_at);
   assert.equal((await h.db.query('SELECT id FROM managed_app_bindings WHERE id=$1', [op.binding_id])).rows.length, 1);
   assert.equal(h.gitlab.state.writes.length, writes);
+
+  h.gitlab.state.delayMs = 400;
+  const retry = h.managed.submit(bundle, randomBytes(32).toString('base64url'), randomUUID());
+  const rejected = assert.rejects(retry, { code: 'OPERATION_CANCELLED' });
+  void rejected.catch(() => undefined);
+  let stalled: string | undefined;
+  for (let remaining = 50; remaining > 0 && !stalled; remaining--) {
+    stalled = (await h.db.query<{ id: string }>(
+      `SELECT operation.id FROM managed_publish_operations operation JOIN managed_app_bindings binding ON binding.id=operation.binding_id
+       WHERE binding.app_key=$1 AND operation.id<>$2 AND operation.active_lease_until > now()`, [source.appKey, op.id],
+    )).rows[0]?.id;
+    if (!stalled) await delay(10);
+  }
+  assert.ok(stalled);
+  await h.db.query(`UPDATE managed_publish_operations SET active_lease_until=now()-interval '1 minute',
+    updated_at=now()-interval '4 minutes' WHERE id=$1`, [stalled]);
+  await peer.managed!.cancelUpload(stalled, { audience: h.config.audience });
+  await rejected;
+  const stopped = (await h.db.query('SELECT status, publication_id, cancelled_at FROM managed_publish_operations WHERE id=$1', [stalled])).rows[0];
+  assert.equal(stopped.status, 'prepared');
+  assert.equal(stopped.publication_id, null);
+  assert.ok(stopped.cancelled_at);
+  assert.equal(h.gitlab.state.writes.length, writes);
+});
+
+test('management scope covers publications, protected uploads and unbound operations in a shared database', async t => {
+  const h = await startManagementFixture(); t.after(h.close);
+  const instance = h.config.gitlabUrl.replace(/\/+$/, '');
+  const elsewhere = 'https://another-gitlab.invalid';
+  const otherAudience = '另一个广场目录';
+  const privateApp = await seedTagCatalog(h.db, h.config.audience, [], 71);
+  const otherApp = await seedTagCatalog(h.db, otherAudience, [], 72);
+  const owner = randomUUID();
+  await h.db.query("INSERT INTO plaza_identities(id,source,subject,name,verified_at) VALUES($1,'tiangong','scope-test','测试作者',now())", [owner]);
+  await h.db.transaction(tx => initializePrivateApplication(tx, privateApp.appId, owner));
+  await h.db.query('UPDATE catalog_apps SET instance_id=$1 WHERE id=ANY($2::uuid[])', [instance, [privateApp.appId, otherApp.appId]]);
+  const candidates = [];
+  for (const [source, audience, projectId, appKey] of [
+    [elsewhere, h.config.audience, null, 'scope-other-source'],
+    [instance, otherAudience, null, 'scope-other-audience'],
+    [null, null, '71', privateApp.source.appKey],
+    [null, null, '72', otherApp.source.appKey],
+  ] as const) {
+    const binding = randomUUID(), operation = randomUUID();
+    await h.db.query('INSERT INTO managed_app_bindings(id,app_key,source_instance,publish_key_digest,created_at,updated_at) VALUES($1,$2,$3,$4,now(),now())',
+      [binding, appKey, source, randomUUID()]);
+    await h.db.query(`INSERT INTO managed_publish_operations(id,binding_id,idempotency_digest,request_digest,manifest_path,
+      project_id,branch,tag,status,created_at,updated_at,audience)
+      VALUES($1,$2,$3,'fixture','ai-app.json',$4,'main','v2.0.0','prepared',now(),now()-interval '4 minutes',$5)`,
+    [operation, binding, randomUUID(), projectId, audience]);
+    candidates.push(operation);
+  }
+  const different = await createApp({ ...h.config, audience: otherAudience }, h.db);
+  t.after(() => different.app.close());
+  const request = (path: string, app = h.app, method: 'GET' | 'POST' = 'GET') =>
+    app.inject({ method, url: `/api/management/${path}`, headers: { host: new URL(h.origin).host } });
+  assert.deepEqual((await request('uploads')).json().items.map((item: any) => item.id), [h.seeds.preparedUpload.operationId]);
+  assert.deepEqual((await request('pending?kind=upload')).json().items.map((item: any) => item.id), [h.seeds.preparedUpload.operationId]);
+  for (const id of candidates) assert.equal((await request(`uploads/${id}/cancel`, h.app, 'POST')).statusCode, 404);
+  const otherUploads = (await request('uploads', different.app)).json().items.map((item: any) => item.id);
+  assert.ok(otherUploads.includes(candidates[1]) && otherUploads.includes(candidates[3]));
+  assert.equal((await request(`uploads/${candidates[1]}/cancel`, different.app, 'POST')).statusCode, 200);
+
+  const original = h.seeds.firstUpload.publicationId;
+  const storedScope = (await h.db.query('SELECT source_instance, audience FROM publications WHERE id=$1', [original])).rows[0];
+  assert.deepEqual(storedScope, { source_instance: instance, audience: h.config.audience });
+  const bindingScope = (await h.db.query('SELECT source_instance FROM managed_app_bindings WHERE id=$1', [h.seeds.firstUpload.managedAppId])).rows[0];
+  assert.equal(bindingScope.source_instance, instance);
+  assert.equal((await request(`publications/${original}`, different.app)).statusCode, 404);
+  assert.equal((await request(`publications/${original}/cancel`, different.app, 'POST')).statusCode, 404);
+  const remote = await createApp({ ...h.config, gitlabUrl: elsewhere }, h.db);
+  t.after(() => remote.app.close());
+  assert.equal((await request('publications', remote.app)).json().total, 0);
+  assert.equal((await request(`publications/${original}`, remote.app)).statusCode, 404);
+  // An unmarked historical row follows the current snapshot's audience.
+  await h.db.query('UPDATE publications SET source_instance=NULL,audience=NULL,submission=$2::jsonb WHERE id=$1',
+    [original, JSON.stringify({ projectId: 72, appKey: otherApp.source.appKey })]);
+  assert.equal((await request(`publications/${original}`)).statusCode, 404);
+  assert.equal((await request('pending?query=sample-72')).json().total, 0);
+  assert.equal((await request(`publications/${original}`, different.app)).statusCode, 200);
 });
 
 test('identity pending reads and cancellation use publication claims and current application maintenance', async t => {
@@ -159,4 +251,90 @@ test('identity pending reads and cancellation use publication claims and current
   assert.equal((await request('pending', 'owner')).json().total, 0);
   const cancelled = (await h.db.query('SELECT analytics_journal FROM publications WHERE id=$1', [publication.id])).rows[0];
   assert.ok(cancelled.analytics_journal.some((event: any) => event.eventName === 'publication_state_changed' && event.toState === 'cancelled'));
+});
+
+test('publication and upload cancellation recheck permissions after maintainer removal and owner handoff', async t => {
+  const postgres = process.env.PLAZA_PENDING_RACE_TEST_DATABASE;
+  const h = await startIdentityHarness('', {
+    db: postgres ? await openDatabase({ url: postgres }) : undefined,
+    superAdminAccount: 'fixture.admin',
+  });
+  t.after(h.close);
+  const owner = await h.login('fixture-member'), maintainer = await h.login('fixture-admin');
+  const peer = await createApp({ ...h.config, managedPublishing: { groupId: '63', groupPath: 'fixture', token: TOKEN } }, h.db);
+  t.after(() => peer.app.close());
+  const publication = await h.service.submit({ projectId: 1, appKey: 'sample-1', manifestPath: 'ai-app.json', commitSha: SHA, tag: DEFAULT_TAG }, TOKEN, randomUUID());
+  assert.equal(publication.status, 'preview_ready', JSON.stringify(publication.error));
+  const { appId } = await seedTagCatalog(h.db, h.config.audience, [], 1);
+  await h.db.query('UPDATE catalog_apps SET instance_id=$1 WHERE id=$2', [h.config.gitlabUrl.replace(/\/+$/, ''), appId]);
+  await h.db.query("INSERT INTO plaza_app_access(app_id,owner_id,scope,maintainer_ids) VALUES ($1,$2,'self',ARRAY[$3]::uuid[])",
+    [appId, owner.user.id, maintainer.user.id]);
+  const binding = randomUUID(), operation = randomUUID();
+  await h.db.query("INSERT INTO managed_app_bindings(id,app_key,project_id,publish_key_digest,created_at,updated_at) VALUES ($1,'sample-1','1',$2,now(),now())",
+    [binding, randomUUID()]);
+  await h.db.query(`INSERT INTO managed_publish_operations(id,binding_id,idempotency_digest,request_digest,manifest_path,branch,tag,status,created_at,updated_at)
+    VALUES ($1,$2,$3,'fixture','ai-app.json','main','v2.0.0','prepared',now(),now()-interval '4 minutes')`, [operation, binding, randomUUID()]);
+
+  async function changeAccess(cancel: () => Promise<unknown>, newOwner: string) {
+    const permission = "UPDATE plaza_app_access SET owner_id=$2,maintainer_ids='{}' WHERE app_id=$1";
+    if (!postgres) {
+      await h.db.query(permission, [appId, newOwner]);
+      await assert.rejects(cancel, { statusCode: 404 });
+      return;
+    }
+    let signalLocked!: (pid: number) => void, signalError!: (error: unknown) => void;
+    let release!: () => void;
+    const locked = new Promise<number>((resolve, reject) => { signalLocked = resolve; signalError = reject; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const change = h.db.transaction(async tx => {
+      const row = (await tx.query<{ pid: number }>('SELECT pg_backend_pid() AS pid FROM catalog_apps WHERE id=$1 FOR UPDATE', [appId])).rows[0];
+      await tx.query(permission, [appId, newOwner]);
+      signalLocked(row.pid);
+      await released;
+    });
+    void change.catch(signalError);
+    const blocker = await locked;
+    const cancelled = assert.rejects(cancel, { statusCode: 404 }).then(() => null, error => error as Error);
+    try {
+      let observed = false;
+      for (let attempt = 0; attempt < 50 && !observed; attempt++) {
+        observed = !!(await h.db.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) LIMIT 1', [blocker])).rows.length;
+        if (!observed) await delay(10);
+      }
+      assert.ok(observed, 'cancellation must wait for the catalog row lock');
+    } finally {
+      release();
+      await change;
+    }
+    const error = await cancelled;
+    if (error) throw error;
+  }
+
+  await changeAccess(() => peer.service.managementCancelPublication(publication.id, maintainer.user.id), owner.user.id);
+  await changeAccess(() => peer.managed!.cancelUpload(operation, { viewerId: owner.user.id, audience: h.config.audience, identityMode: true }),
+    maintainer.user.id);
+  assert.equal((await h.db.query('SELECT status FROM publications WHERE id=$1', [publication.id])).rows[0].status, 'preview_ready');
+  assert.equal((await h.db.query('SELECT cancelled_at FROM managed_publish_operations WHERE id=$1', [operation])).rows[0].cancelled_at, null);
+
+  if (postgres) {
+    const concurrentUpdate: Database['transaction'] = work => h.db.transaction(tx => work({
+      async query<Row extends QueryResultRow>(sql: string, params?: readonly unknown[]) {
+        const result = await tx.query<Row>(sql, params);
+        if (sql.endsWith('GROUP BY record_kind, filter_status')) {
+          await h.db.query("UPDATE publications SET status='failed' WHERE id=$1", [publication.id]);
+        }
+        return result;
+      },
+    }));
+    const sourceInstance = h.config.gitlabUrl.replace(/\/+$/, '');
+    const readerOptions = { sourceInstance, identityMode: true, audience: h.config.audience };
+    const filters = { query: '', kind: 'publication', status: 'preview_ready', sort: 'updated_desc',
+      page: 1, pageSize: 1, viewerId: maintainer.user.id, audience: h.config.audience } as const;
+    const snapshot = await createPreviewAdministration({ ...h.db, transaction: concurrentUpdate }, readerOptions).pending(filters);
+    assert.equal(snapshot.total, 1);
+    assert.deepEqual(snapshot.items.map(item => item.id), [publication.id]);
+    const refreshed = await createPreviewAdministration(h.db, readerOptions).pending(filters);
+    assert.equal(refreshed.total, 0);
+    assert.deepEqual(refreshed.items, []);
+  }
 });

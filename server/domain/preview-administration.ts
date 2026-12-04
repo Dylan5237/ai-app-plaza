@@ -1,7 +1,7 @@
-import { appAccessPredicate } from './app-access.js';
+import { appAccessPredicate, publicationScopeSql } from './app-access.js';
 import type { Database } from './database.js';
 import { DomainError } from './errors.js';
-import { uploadHasPublicationSql, uploadMaintenanceSql, uploadRecentSql, type ManagedPublisher } from './managed-publisher.js';
+import { uploadHasPublicationSql, uploadVisibilitySql, uploadRecentSql, type ManagedPublisher } from './managed-publisher.js';
 import type { AppView, PublicationChange, PublicationStatus } from './service.js';
 
 export type AdminPreviewStatus = 'all' | 'preview_ready' | 'expired' | 'checking' | 'failed';
@@ -43,9 +43,9 @@ interface PendingRow extends Omit<RecordRow, 'status' | 'expires_at' | 'next_act
   next_action: string | null;
   confirmed: boolean;
   confirm_locked: boolean;
+  edit_locked: boolean;
   managed_source: boolean;
   recent: boolean;
-  has_publication: boolean;
 }
 
 const pendingOrder = {
@@ -89,20 +89,27 @@ function summary(row: RecordRow): AdminPreviewSummary {
 
 // This reader deliberately does not use publication(id, ticket): reading an expired
 // publication there clears credentials. Administration must only SELECT safe fields.
-export function createPreviewAdministration(db: Database, options: { includeConfirmed?: boolean; identityMode?: boolean; sourceInstance?: string } = {}) {
+export function createPreviewAdministration(db: Database, options: {
+  includeConfirmed?: boolean; identityMode?: boolean; sourceInstance?: string; audience?: string;
+} = {}) {
   const listBase = options.includeConfirmed ? PUBLICATION_STATUSES : BASE;
   const identityMode = options.identityMode;
   const sourceInstance = options.sourceInstance;
+  const configAudience = options.audience;
   const appMatch = (instanceParameter?: string) => `a.project_id=publications.submission->>'projectId'
     AND a.app_key=publications.submission->>'appKey'${instanceParameter ? ` AND a.instance_id=${instanceParameter}` : ''}`;
-  function visibleTo(params: unknown[], instanceParameter?: string, viewerId?: string): string {
+  function addParam(params: unknown[], value: string | undefined): string | undefined {
+    if (value === undefined) return undefined;
+    params.push(value);
+    return `$${params.length}`;
+  }
+  function visibleTo(instanceParameter?: string, audienceParameter?: string, actor?: string): string {
     const matchingApp = appMatch(instanceParameter);
-    if (!viewerId) return `identity_required=false
+    const scope = publicationScopeSql(instanceParameter, audienceParameter);
+    if (!actor) return `${scope} AND identity_required=false
       AND NOT EXISTS(SELECT 1 FROM plaza_publication_actors pa WHERE pa.publication_id=publications.id)
       AND NOT EXISTS(SELECT 1 FROM catalog_apps a JOIN plaza_app_access ap ON ap.app_id=a.id WHERE ${matchingApp})`;
-    params.push(viewerId);
-    const actor = `$${params.length}::uuid`;
-    return `(EXISTS(SELECT 1 FROM plaza_publication_actors pa WHERE pa.publication_id=publications.id AND pa.user_id=${actor}
+    return `${scope} AND (EXISTS(SELECT 1 FROM plaza_publication_actors pa WHERE pa.publication_id=publications.id AND pa.user_id=${actor}
         AND NOT EXISTS(SELECT 1 FROM catalog_apps a WHERE ${matchingApp}))
       OR EXISTS(SELECT 1 FROM catalog_apps a WHERE ${matchingApp}
         AND ${appAccessPredicate(actor, true)}))`;
@@ -110,8 +117,11 @@ export function createPreviewAdministration(db: Database, options: { includeConf
   return {
     async list(options: { query: string; status: AdminPreviewStatus; page: number; pageSize?: number; viewerId?: string }) {
       if (identityMode && !options.viewerId) throw new DomainError(401, 'LOGIN_REQUIRED', '请登录后查看本人的发布候选。');
-      const params: unknown[] = sourceInstance ? [sourceInstance] : [];
-      let where = `${listBase} AND ${visibleTo(params, sourceInstance ? '$1' : undefined, options.viewerId)}`;
+      const params: unknown[] = [];
+      const instance = addParam(params, sourceInstance);
+      const audience = addParam(params, configAudience);
+      const viewer = addParam(params, options.viewerId);
+      let where = `${listBase} AND ${visibleTo(instance, audience, viewer && `${viewer}::uuid`)}`;
       if (options.query.trim()) {
         params.push(`%${options.query.trim().replace(/[\\%_]/g, '\\$&')}%`);
         const pattern = `$${params.length}`;
@@ -142,15 +152,13 @@ export function createPreviewAdministration(db: Database, options: { includeConf
       page: number; pageSize: number; viewerId?: string; audience: string;
     }, managed?: ManagedPublisher) {
       if (identityMode && !filters.viewerId) throw new DomainError(401, 'LOGIN_REQUIRED', '请登录后查看本人的发布候选。');
-      const params: unknown[] = sourceInstance ? [sourceInstance] : [];
-      const visibility = visibleTo(params, sourceInstance ? '$1' : undefined, filters.viewerId);
-      let uploadAccess = '';
-      if (identityMode) {
-        // visibleTo appends the viewer as the last parameter when authenticated.
-        const actor = `$${params.length}::uuid`;
-        params.push(filters.audience);
-        uploadAccess = ` AND ${uploadMaintenanceSql(actor, sourceInstance ? '$1' : "''", `$${params.length}`)}`;
-      }
+      const params: unknown[] = [];
+      const instance = addParam(params, sourceInstance);
+      const audience = addParam(params, configAudience ?? filters.audience)!;
+      const viewer = addParam(params, filters.viewerId);
+      const actor = viewer && `${viewer}::uuid`;
+      const visibility = visibleTo(instance, audience, actor);
+      const uploadAccess = uploadVisibilitySql(instance ?? "''", audience, identityMode ? actor : undefined);
       let matchingQuery = '';
       if (filters.query.trim()) {
         params.push(`%${filters.query.trim().replace(/[\\%_]/g, '\\$&')}%`);
@@ -163,20 +171,34 @@ export function createPreviewAdministration(db: Database, options: { includeConf
           confirmed_at IS NOT NULL OR superseded_by_publication_id IS NOT NULL AS confirmed,
           EXISTS (SELECT 1 FROM plaza_publication_confirm_claims claim
             WHERE claim.publication_id=publications.id AND claim.expires_at > now()) AS confirm_locked,
+          EXISTS (SELECT 1 FROM plaza_publication_edit_claims claim
+            WHERE claim.publication_id=publications.id AND claim.expires_at > now()) AS edit_locked,
           EXISTS (SELECT 1 FROM managed_publish_operations op
             WHERE op.publication_id=publications.id OR op.id=publications.managed_operation_id) AS managed_source,
-          false AS recent, false AS has_publication
+          false AS recent
         FROM publications WHERE ${listBase} AND ${visibility}
         UNION ALL
         SELECT operation.id, binding.app_key, operation.tag, NULL::jsonb,
           operation.status, operation.created_at, operation.updated_at, NULL::timestamptz, NULL::text, NULL::text, NULL::text,
-          'upload', 'uploading', false, false, false, ${uploadRecentSql}, (${uploadHasPublicationSql})
+          'upload', 'uploading', false, false, false, false, ${uploadRecentSql}
         FROM managed_publish_operations operation JOIN managed_app_bindings binding ON binding.id=operation.binding_id
-        WHERE operation.publication_id IS NULL AND operation.cancelled_at IS NULL${uploadAccess}
+        WHERE NOT (${uploadHasPublicationSql}) AND operation.cancelled_at IS NULL AND ${uploadAccess}
       ), matching AS (SELECT * FROM pending ${matchingQuery})`;
-      const groups = (await db.query<{ record_kind: PendingKind; filter_status: Exclude<PendingStatus, 'all'>; total: string | number }>(
-        `${candidates} SELECT record_kind, filter_status, count(*) AS total FROM matching GROUP BY record_kind, filter_status`, params,
-      )).rows;
+      const { page, pageSize } = filters;
+      const [groups, rows] = await db.transaction(async tx => {
+        await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+        const groups = (await tx.query<{ record_kind: PendingKind; filter_status: Exclude<PendingStatus, 'all'>; total: string | number }>(
+          `${candidates} SELECT record_kind, filter_status, count(*) AS total FROM matching GROUP BY record_kind, filter_status`, params,
+        )).rows;
+        const offset = params.length;
+        const rows = (await tx.query<PendingRow>(
+          `${candidates} SELECT * FROM matching
+           WHERE $${offset + 1} IN ('all', record_kind) AND $${offset + 2} IN ('all', filter_status)
+           ORDER BY ${pendingOrder[filters.sort]} LIMIT $${offset + 3} OFFSET $${offset + 4}`,
+          [...params, filters.kind, filters.status, pageSize, (page - 1) * pageSize],
+        )).rows;
+        return [groups, rows] as const;
+      });
       const counts = { all: 0, publication: 0, upload: 0, preview_ready: 0, checking: 0, failed: 0, expired: 0, uploading: 0 };
       let total = 0;
       for (const group of groups) {
@@ -187,22 +209,16 @@ export function createPreviewAdministration(db: Database, options: { includeConf
         if ((filters.kind === 'all' || filters.kind === group.record_kind) &&
             (filters.status === 'all' || filters.status === group.filter_status)) total += count;
       }
-      const { page, pageSize } = filters;
-      params.push(filters.kind, filters.status, pageSize, (page - 1) * pageSize);
-      const rows = await db.query<PendingRow>(
-        `${candidates} SELECT * FROM matching
-          WHERE $${params.length - 3} IN ('all', record_kind) AND $${params.length - 2} IN ('all', filter_status)
-          ORDER BY ${pendingOrder[filters.sort]} LIMIT $${params.length - 1} OFFSET $${params.length}`, params,
-      );
-      const items = await Promise.all(rows.rows.map(async row => {
+      const items = await Promise.all(rows.map(async row => {
         const upload = row.record_kind === 'upload';
         const expired = row.filter_status === 'expired';
-        const inProgress = upload && (row.recent || managed?.isUploadActive(row.id) === true);
-        const canConfirm = !upload && row.status === 'preview_ready' && !expired;
+        const inProgress = upload && row.recent;
+        const canConfirm = !upload && row.status === 'preview_ready' && !expired && !row.edit_locked;
         const canRetry = !upload && row.status === 'failed' && !expired && row.next_action === 'retry';
         let editDisabledReason: string | undefined;
         if (!upload) {
-          if (row.confirmed) editDisabledReason = '该预览已开始确认或已被替代。';
+          if (row.edit_locked) editDisabledReason = '该预览正在保存资料修订。';
+          else if (row.confirmed) editDisabledReason = '该预览已开始确认或已被替代。';
           else if (expired) editDisabledReason = '预览已过期，请重新发布。';
           else if (!canConfirm) editDisabledReason = '只有等待确认的预览可编辑。';
           else if (!managed) editDisabledReason = '当前服务未启用统一托管发布。';
@@ -221,10 +237,10 @@ export function createPreviewAdministration(db: Database, options: { includeConf
         }
         let cancelDisabledReason: string | undefined;
         if (upload) {
-          if (row.has_publication) cancelDisabledReason = '该上传已生成预览，请在预览记录中处理。';
-          else if (inProgress) cancelDisabledReason = '上传或源码准备仍在执行中。';
+          if (inProgress) cancelDisabledReason = '上传或源码准备仍在执行中。';
           else if (!managed) cancelDisabledReason = '当前服务未启用统一托管发布。';
-        } else if (row.confirmed || row.confirm_locked) cancelDisabledReason = '该预览已开始确认收录。';
+        } else if (row.edit_locked) cancelDisabledReason = '该预览正在保存资料修订。';
+        else if (row.confirmed || row.confirm_locked) cancelDisabledReason = '该预览已开始确认收录。';
         else if (row.status === 'checking' && !expired) cancelDisabledReason = '来源核验仍在执行中。';
         return {
           id: row.id, ...applicationSummary(row), recordKind: row.record_kind, status: row.status, expired,
@@ -244,10 +260,12 @@ export function createPreviewAdministration(db: Database, options: { includeConf
     },
 
     async detail(id: string) {
-      const row = (await db.query<RecordRow>(`SELECT ${FIELDS}, preview_jsonb FROM publications WHERE id = $1 AND ${BASE} AND identity_required=false
-        AND NOT EXISTS(SELECT 1 FROM plaza_publication_actors pa WHERE pa.publication_id=publications.id)
-        AND NOT EXISTS(SELECT 1 FROM catalog_apps a JOIN plaza_app_access ap ON ap.app_id=a.id
-          WHERE ${appMatch(sourceInstance ? '$2' : undefined)})`, sourceInstance ? [id, sourceInstance] : [id])).rows[0];
+      const params: unknown[] = [id];
+      const instance = addParam(params, sourceInstance);
+      const audience = addParam(params, configAudience);
+      const row = (await db.query<RecordRow>(
+        `SELECT ${FIELDS}, preview_jsonb FROM publications WHERE id=$1 AND ${BASE} AND ${visibleTo(instance, audience)}`, params,
+      )).rows[0];
       if (!row) throw new DomainError(404, 'NOT_FOUND', '未找到未确认的发布记录');
       const stored = json(row.preview_jsonb);
       let preview: AppView | undefined;

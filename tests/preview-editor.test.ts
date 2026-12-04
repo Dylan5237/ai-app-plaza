@@ -7,6 +7,7 @@ import test, { type TestContext } from 'node:test';
 import { createApp } from '../server/app.js';
 import { createAppAccessService } from '../server/domain/app-access.js';
 import { openDatabase } from '../server/domain/database.js';
+import { createManagedPublisher } from '../server/domain/managed-publisher.js';
 import { DEFAULT_TAG, manifest, SHA, startGitLabFixture, TOKEN } from './helpers/gitlab-fixture.js';
 import { startIdentityHarness } from './helpers/identity-fixture.js';
 import { MANAGED_GITLAB_TOKEN, startManagedGitLabFixture } from './helpers/managed-gitlab-fixture.js';
@@ -121,13 +122,40 @@ test('private preview editor edits first-time managed preview, preserves code, c
   editedDocs['README.md'] = '# 预览直接编辑后的名称\n\n直接编辑并保存的完整说明。';
 
   const editKey = randomUUID();
-  const editRes = await integrated.app.inject({
+  const editPayload = { expectedAppRevision: 0, manifest: editedManifest, documents: editedDocs };
+  await h.db.query('INSERT INTO plaza_publication_actors(publication_id,user_id) VALUES($1,$2)', [oldId, owner.user.id]);
+  let signalFirstWrite!: () => void, releaseWrite!: () => void;
+  const firstWrite = new Promise<void>(resolve => { signalFirstWrite = resolve; });
+  const writeReleased = new Promise<void>(resolve => { releaseWrite = resolve; });
+  managedGitlab.state.beforeWrite = async () => {
+    signalFirstWrite();
+    await writeReleased;
+  };
+  const save = integrated.app.inject({
     method: 'POST',
     url: `/plaza/api/publications/${oldId}/editor`,
     headers: headers(owner, { authorization: `Bearer ${oldTicket}`, 'idempotency-key': editKey }),
-    payload: { expectedAppRevision: 0, manifest: editedManifest, documents: editedDocs },
+    payload: editPayload,
   });
+  try {
+    await Promise.race([firstWrite, save.then(response => assert.fail(response.body))]);
+    assert.equal((await h.db.query('SELECT claim_id FROM plaza_publication_edit_claims WHERE publication_id=$1', [oldId])).rows.length, 1);
+    assert.equal(managedGitlab.state.writes.length, writesBefore);
+    await assert.rejects(integrated.service.managementCancelPublication(oldId, owner.user.id), { code: 'PUBLICATION_EDIT_IN_PROGRESS' });
+    await assert.rejects(integrated.service.confirm(oldId, oldTicket, { revision: first.revision, digest: first.digest! }, owner.user.id),
+      { code: 'PUBLICATION_EDIT_IN_PROGRESS' });
+    const peer = createManagedPublisher({ db: h.db, service: integrated.service, audience: h.config.audience,
+      gitlabUrl: managedGitlab.url, gitlabToken: MANAGED_GITLAB_TOKEN, groupId: '63', secret: h.config.secret });
+    await assert.rejects(peer.editPublicationMetadata(oldId, editPayload, randomUUID(), {
+      management: false, ticket: oldTicket, viewerId: owner.user.id,
+    }), { code: 'PUBLICATION_EDIT_IN_PROGRESS' });
+  } finally {
+    managedGitlab.state.beforeWrite = undefined;
+    releaseWrite();
+  }
+  const editRes = await save;
   assert.equal(editRes.statusCode, 200, editRes.body);
+  assert.equal((await h.db.query('SELECT claim_id FROM plaza_publication_edit_claims WHERE publication_id=$1', [oldId])).rows.length, 0);
   const editBody = editRes.json();
   assert.ok(editBody.ticket);
   assert.ok(editBody.operationId);
@@ -304,19 +332,25 @@ test('editing an update preview overlays on top of the pending update commit and
 
 test('non-managed direct GitLab preview returns editable: false from preview editor', async t => {
   const { h, integrated, owner, headers } = await setup(t);
-  // Direct GitLab publication on h.service (using read-only GitLab fixture from h).
+  const sameSource = await createApp({
+    ...h.config,
+    managedPublishing: { token: TOKEN, groupId: '63', groupPath: 'fixture/apps' },
+  }, h.db);
+  t.after(() => sameSource.app.close());
   const direct = await h.service.submit({
     projectId: 1, appKey: 'sample-1', manifestPath: 'ai-app.json', commitSha: SHA, tag: DEFAULT_TAG,
   }, TOKEN, randomUUID());
   assert.equal(direct.status, 'preview_ready');
 
-  const res = await integrated.app.inject({
+  const request = {
     url: `/plaza/api/publications/${direct.id}/editor`,
     headers: headers(owner, { authorization: `Bearer ${direct.ticket}` }),
-  });
+  };
+  const res = await sameSource.app.inject(request);
   assert.equal(res.statusCode, 200, res.body);
   assert.equal(res.json().editable, false);
   assert.match(res.json().reason, /托管/);
+  assert.equal((await integrated.app.inject(request)).statusCode, 404);
 });
 
 test('preview editor refuses Agent distribution changes and conflicts if confirm has started', async t => {

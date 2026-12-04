@@ -208,6 +208,7 @@ export async function startManagementFixture({ port, path = 'memory://', staticD
       app,
       service: created.service,
       managed: created.managed,
+      config,
       db,
       gitlab,
       origin,

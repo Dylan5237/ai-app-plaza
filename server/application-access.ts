@@ -84,6 +84,6 @@ export function registerApplicationAccess(app: FastifyInstance, db: Database, au
   app.get('/api/access/author-stats', async request => {
     const actorId = await user(request);
     const { period } = z.object({ period: z.enum(['7d', '30d', '90d']).default('30d') }).parse(request.query);
-    return authorAppStats(db, analytics, actorId, period);
+    return authorAppStats(db, analytics, actorId, audience, period);
   });
 }

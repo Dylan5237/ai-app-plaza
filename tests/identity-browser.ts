@@ -91,6 +91,24 @@ async function verifyGroupNavigation() {
   } finally {
     await unauthorized.close();
   }
+
+  const signedOut = await browser.newPage();
+  try {
+    await signedOut.goto(h.origin + '/plaza/?space=groups');
+    const login = signedOut.getByRole('button', { name: '使用天宫身份登录', exact: true });
+    await signedOut.getByText('请核验天宫身份后访问成员与小组。').waitFor();
+    await signedOut.evaluate(() => localStorage.setItem('fixture-sky-token', 'fixture-admin'));
+    await login.click();
+    const heading = signedOut.getByRole('heading', { name: '成员与小组', exact: true });
+    await heading.waitFor();
+    await signedOut.getByRole('button', { name: '返回应用广场', exact: true }).click();
+    await signedOut.getByRole('button', { name: '退出广场', exact: true }).click();
+    await login.click();
+    await signedOut.getByRole('button', { name: '退出广场', exact: true }).waitFor();
+    assert.equal(await heading.count(), 0);
+  } finally {
+    await signedOut.close();
+  }
 }
 const errors: string[] = [];
 const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });

@@ -41,7 +41,7 @@ async function harness() {
   const db = await openDatabase({ path: 'memory://' });
   const gitlab = await startManagedGitLabFixture();
   const service = createService({ db, gitlabUrl: gitlab.url, publicOrigin: 'http://127.0.0.1:4173', secret: SECRET, audience: AUDIENCE });
-  const managed = createManagedPublisher({ db, gitlabUrl: gitlab.url, gitlabToken: MANAGED_GITLAB_TOKEN, groupId: '63', secret: SECRET, service });
+  const managed = createManagedPublisher({ db, audience: AUDIENCE, gitlabUrl: gitlab.url, gitlabToken: MANAGED_GITLAB_TOKEN, groupId: '63', secret: SECRET, service });
   const app = Fastify({ logger: false });
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof DomainError) return reply.code(error.statusCode).send({ error: { code: error.code, message: error.message } });
@@ -320,7 +320,7 @@ test('management editor routes are absent when local management is disabled', as
   const db = await openDatabase({ path: 'memory://' });
   const gitlab = await startManagedGitLabFixture();
   const service = createService({ db, gitlabUrl: gitlab.url, publicOrigin: 'http://127.0.0.1:4173', secret: SECRET, audience: AUDIENCE });
-  const managed = createManagedPublisher({ db, gitlabUrl: gitlab.url, gitlabToken: MANAGED_GITLAB_TOKEN, groupId: '63', secret: SECRET, service });
+  const managed = createManagedPublisher({ db, audience: AUDIENCE, gitlabUrl: gitlab.url, gitlabToken: MANAGED_GITLAB_TOKEN, groupId: '63', secret: SECRET, service });
   const app = Fastify({ logger: false });
   registerManagementEditor(app, { localManagement: false } as Config, db, service, managed);
   await app.ready();

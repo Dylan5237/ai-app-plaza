@@ -26,6 +26,26 @@ export function appAccessPredicate(viewer = 'NULL::uuid', management = false, al
         WHERE g.enabled=true AND g.id=ANY(p.group_ids) AND gm.user_id=${viewer}))))`;
 }
 
+/** Management can read legacy publications only when their catalog association fits its scope. */
+export function publicationScopeSql(instance: string | undefined, audience: string | undefined): string {
+  const conditions: string[] = [];
+  const mismatches: string[] = [];
+  if (instance) {
+    conditions.push(`(publications.source_instance IS NULL OR publications.source_instance=${instance})`);
+    mismatches.push(`(publications.source_instance IS NULL AND a.instance_id<>${instance})`);
+  }
+  if (audience) {
+    conditions.push(`(publications.audience IS NULL OR publications.audience=${audience})`);
+    mismatches.push(`(${instance ? `a.instance_id=${instance} AND ` : ''}s.audience IS DISTINCT FROM ${audience})`);
+  }
+  if (mismatches.length) conditions.push(`NOT EXISTS (
+    SELECT 1 FROM catalog_apps a LEFT JOIN published_snapshots s ON s.id=a.current_snapshot_id
+    WHERE a.project_id=publications.submission->>'projectId' AND a.app_key=publications.submission->>'appKey'
+      AND (${mismatches.join(' OR ')})
+  )`);
+  return conditions.join(' AND ') || 'true';
+}
+
 export async function publicCatalogAppIds(db: Queryable, audience: string): Promise<string[]> {
   return (await db.query<{ id: string }>(`SELECT a.id FROM catalog_apps a
     JOIN published_snapshots s ON s.id=a.current_snapshot_id

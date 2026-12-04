@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { managementEnabled, type Config } from './config.js';
 import type { Database } from './domain/database.js';
 import { DomainError } from './domain/errors.js';
-import { uploadMaintenanceSql, type ManagedPublisher } from './domain/managed-publisher.js';
+import { uploadHasPublicationSql, uploadVisibilitySql, type ManagedPublisher } from './domain/managed-publisher.js';
 import { createPreviewAdministration } from './domain/preview-administration.js';
 import type { PlazaService } from './domain/service.js';
 import { registerManagementEditor } from './management-editor.js';
@@ -30,7 +30,7 @@ export function registerManagement(app: FastifyInstance, config: Config, db: Dat
   registerManagementLifecycle(app, config, db, service, managed);
   registerManagementEditor(app, config, db, service, managed);
   const sourceInstance = new URL(config.gitlabUrl).toString().replace(/\/+$/, '');
-  const publications = createPreviewAdministration(db, { includeConfirmed: true, identityMode: !!config.tiangong, sourceInstance });
+  const publications = createPreviewAdministration(db, { includeConfirmed: true, identityMode: !!config.tiangong, sourceInstance, audience: config.audience });
   const paging = z.object({
     query: z.string().max(200).default(''),
     page: z.coerce.number().int().min(1).max(100000).default(1),
@@ -87,12 +87,10 @@ export function registerManagement(app: FastifyInstance, config: Config, db: Dat
 
   app.get('/api/management/uploads', async request => {
     const options = paging.parse(request.query);
-    const params: unknown[] = [];
-    let where = 'operation.publication_id IS NULL AND operation.cancelled_at IS NULL';
-    if (config.tiangong) {
-      params.push(request.plazaUserId, sourceInstance, config.audience);
-      where += ` AND ${uploadMaintenanceSql('$1::uuid', '$2', '$3')}`;
-    }
+    const params: unknown[] = [sourceInstance, config.audience];
+    if (config.tiangong) params.push(request.plazaUserId ?? null);
+    let where = `NOT (${uploadHasPublicationSql}) AND operation.cancelled_at IS NULL
+      AND ${uploadVisibilitySql('$1', '$2', config.tiangong ? '$3::uuid' : undefined)}`;
     if (options.query.trim()) {
       const pattern = searchParam(options.query, params);
       where += ` AND (binding.app_key ILIKE ${pattern} OR operation.tag ILIKE ${pattern})`;

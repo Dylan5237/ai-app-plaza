@@ -314,14 +314,15 @@ try {
     await aiComposer.fill('绘制销售趋势图');
     await aiPage.getByRole('button', { name: '发送', exact: true }).click();
     const aiGuidance = aiPage.getByTestId('empty-search-guidance');
-    await aiGuidance.getByText('先用图表类型和数据对象查找。', { exact: true }).waitFor();
+    await aiGuidance.getByText(/用常见同义词重试/).waitFor();
+    assert.equal(await aiGuidance.getByText('先用图表类型和数据对象查找。').count(), 0);
     llm.state.reply = () => ({ picks: [], question: '你想分析哪个市场？' });
     await aiComposer.fill('分析市场趋势');
     await aiPage.getByRole('button', { name: '发送', exact: true }).click();
     await aiPage.getByText('你想分析哪个市场？', { exact: true }).waitFor();
     const [freshRequest] = await Promise.all([
       aiPage.waitForRequest(request => new URL(request.url()).pathname === '/api/apps/smart-search'),
-      aiGuidance.getByTestId('empty-search-suggestion').click(),
+      aiGuidance.getByTestId('empty-search-suggestion').filter({ hasText: /^绘制销量图$/ }).click(),
     ]);
     assert.equal(new URL(freshRequest.url()).searchParams.get('query'), '绘制销量图');
     await aiPage.getByText('你想分析哪个市场？', { exact: true }).nth(1).waitFor();

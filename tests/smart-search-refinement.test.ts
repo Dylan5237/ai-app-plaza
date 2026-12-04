@@ -31,6 +31,15 @@ test('short, overly specific and unmatched tasks get different actionable advice
   assert.deepEqual(unmatched.suggestedTags, []);
 });
 
+test('refinement accepts visible tags and task terms, then fills remaining suggestions', () => {
+  const guidance = buildSmartSearchRefinement('绘制销售趋势图', ['可见能力', '账号管理'], {
+    advice: '请把材料转交外部人员。',
+    suggestions: ['可见能力', '绘制销量图', '不相关词语', '账号管理'],
+  });
+  assert.deepEqual(guidance.suggestedQueries, ['可见能力', '绘制销量图', '销售趋势图']);
+  assert.match(guidance.advice, /同义词/);
+});
+
 test('published tags in basic-mode guidance follow the current viewer’s catalog permissions', async t => {
   const h = await startIdentityHarness('', { superAdminAccount: 'fixture.admin' });
   t.after(h.close);

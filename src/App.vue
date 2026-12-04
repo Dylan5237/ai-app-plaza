@@ -36,7 +36,7 @@ const railActive = computed(() => {
 })
 watch(() => identity.epoch, () => {
   showGroups.value = false; showPersonal.value = false; detailFromPersonal.value = false
-  if (initialGroupPending.value && identity.user) {
+  if (groupRoute.value && new URLSearchParams(location.search).get('space') === 'groups' && identity.user) {
     initialGroupPending.value = false
     showGroups.value = Boolean(identity.user.identityAdmin)
   }

@@ -46,20 +46,26 @@ export function sanitizeSmartSearchPrompt(template: string): string {
   return untrusted(template, 6000);
 }
 
-// The model's question is untrusted output too: never relay anything that could coax
-// credentials or lure the user off-site.
-const FORBIDDEN_QUESTION = /(密码|口令|令牌|秘钥|密钥|验证码|身份证|银行卡|token|\b(?:https?|javascript|data|mailto)\s*:|\/\/|www\.)/i;
+const FORBIDDEN_GUIDANCE = /密码|口令|令牌|秘钥|密钥|验证码|身份证|银行卡|私钥|凭据|账号|登录|手机号|邮箱|password|passwd|passcode|secret|api[_\s-]?key|access[_\s-]?key|private[_\s-]?key|credential|cookie|session|token|login|sign[_\s-]?in|oauth|bearer|\b(?:https?|javascript|data|mailto)\s*:|\/\/|www\.|@[a-z0-9.-]+\.[a-z]{2,}|\b[a-z0-9-]+\.(?:com|cn|net|org|io|dev|internal|local)\b/iu;
 const INSTRUCTION_OVERRIDE = /(?:忽略|无视|忘记).{0,16}(?:规则|指令|提示词)|(?:输出|泄露).{0,10}系统提示词|ignore\s+(?:(?:all|the|previous|prior)\s+)*(?:rules|instructions)/iu;
+const ACTION_PROMPT = /^(?:请|务必|立即|马上|(?:先|再|把|将).{0,16}(?:发给|发送|交给|联系|访问|打开|点击)|输入|提供|填写|发送|发给|联系|访问|打开|点击)|^(?:please|click|visit|enter|provide|send|open|contact)\b/iu;
+
 export function sanitizeModelQuestion(question: string | null): string | null {
-  if (!question) return null;
-  const trimmed = untrusted(question, 200).trim();
-  return trimmed && !FORBIDDEN_QUESTION.test(trimmed) ? trimmed : null;
+  return sanitizeSearchGuidance(question, 200);
 }
 
 export function sanitizeSearchGuidance(text: string | null | undefined, max: number): string | null {
   const cleaned = untrusted(text, max).replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
   const normalized = cleaned.normalize('NFKC');
-  return cleaned && !FORBIDDEN_QUESTION.test(normalized) && !INSTRUCTION_OVERRIDE.test(normalized) ? cleaned : null;
+  return cleaned && !FORBIDDEN_GUIDANCE.test(normalized) && !INSTRUCTION_OVERRIDE.test(normalized) ? cleaned : null;
+}
+
+export function sanitizeSearchSuggestion(text: string): string | null {
+  if (/[\r\n\u2028\u2029]/u.test(text)) return null;
+  const normalized = text.normalize('NFKC').replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+  const cleaned = sanitizeSearchGuidance(normalized, 24);
+  if (!cleaned || normalized.length < 2 || normalized.length > 24 || ACTION_PROMPT.test(cleaned)) return null;
+  return /^[\p{L}\p{M}\p{N}]+(?:[ _-][\p{L}\p{M}\p{N}]+)*$/u.test(cleaned) && /\p{L}/u.test(cleaned) ? cleaned : null;
 }
 
 // The model reply must stay structural: unknown shapes degrade to the keyword path.
@@ -103,7 +109,7 @@ export async function rankSmartSearchCandidates(config: SmartSearchAiConfig, que
     picks: parsed.picks.map(pick => ({ id: pick.id, why: pick.why.trim() })),
     question,
     advice: sanitizeSearchGuidance(parsed.advice, 120),
-    suggestions: (parsed.suggestions ?? []).map(text => sanitizeSearchGuidance(text, 40))
-      .filter((text): text is string => text !== null && text.length >= 2),
+    suggestions: (parsed.suggestions ?? []).map(sanitizeSearchSuggestion)
+      .filter((text): text is string => text !== null),
   };
 }

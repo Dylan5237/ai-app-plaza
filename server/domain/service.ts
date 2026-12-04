@@ -1,4 +1,4 @@
-import { appAccessPredicate, requireAppAction, initializePrivateApplication, accessRecord, type AppAccess, type ShareScope } from './app-access.js';
+import { appAccessPredicate, publicationScopeSql, requireAppAction, initializePrivateApplication, accessRecord, type AppAccess, type ShareScope } from './app-access.js';
 import { rankSmartSearchCandidates, sanitizeModelQuestion, type SmartSearchAiConfig, type SmartSearchAiRanking } from './smart-search-ai.js';
 import { buildSmartSearchRefinement, type SmartSearchEmptyGuidance } from './smart-search-refinement.js';
 import { effectiveSmartSearchPrompt } from './smart-search-prompt.js';
@@ -15,7 +15,7 @@ import {
 import { isDeepStrictEqual } from "node:util";
 import { open as openFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { DomainError } from "./errors.js";
+import { DomainError, operationCancelled, publicationEditInProgress } from "./errors.js";
 import type { Database, Queryable } from "./database.js";
 import {
   changeAppLifecycle,
@@ -130,13 +130,16 @@ export interface PlazaService {
     input: SubmitInput,
     gitlabToken: string,
     idempotencyKey: string,
-    origin?: { mode: 'managed'; operationId: string; replacesPublicationId?: string; replaceActorUserId?: string },
+    origin?: {
+      mode: 'managed'; operationId: string; uploadLeaseUntil?: string;
+      replacesPublicationId?: string; replaceActorUserId?: string; editClaimId?: string;
+    },
   ): Promise<SubmitResult>;
   lookupManagedReceipt(input: SubmitInput, gitlabToken: string, idempotencyKey: string): Promise<SubmitResult | undefined>;
   publication(id: string, ticket: string, viewerId?: string): Promise<PublicationView>;
   receiptView(id: string, ticket: string, viewerId?: string): Promise<PublicationView>;
   managedReceipt(id: string, input: SubmitInput): Promise<SubmitResult>;
-  resumeCheckingPublication(id: string, input: SubmitInput): Promise<SubmitResult>;
+  resumeCheckingPublication(id: string, input: SubmitInput, editClaimId?: string): Promise<SubmitResult>;
   confirm(id: string, ticket: string, confirmation: { revision: number; digest: string }, viewerId?: string): Promise<PublicationView>;
   retry(id: string, ticket: string, viewerId?: string): Promise<PublicationView>;
   managementPublication(id: string, viewerId?: string): Promise<PublicationView>;
@@ -154,6 +157,8 @@ export interface PlazaService {
 
 interface PublicationRecord {
   identity_required: boolean;
+  source_instance: string | null;
+  audience: string | null;
   id: string;
   actor_id: string;
   idempotency_digest: string;
@@ -340,7 +345,7 @@ export function createService(config: ServiceConfig): PlazaService {
     if (!/^[0-9a-f-]{36}$/i.test(id) || typeof ticket !== "string" || ticket.length > 256) throw notFound();
     const result = await config.db.query<PublicationRecord>("SELECT * FROM publications WHERE id = $1", [id]);
     const record = result.rows[0];
-    if (!record) throw notFound();
+    if (!record || !hasPublicationOrigin(record)) throw notFound();
     checkTicket(record, ticket);
     if (new Date(record.expires_at).getTime() <= Date.now()) {
       await config.db.query(
@@ -363,11 +368,26 @@ export function createService(config: ServiceConfig): PlazaService {
 
   async function loadManagementPublication(id: string, forWrite = false): Promise<PublicationRecord> {
     if (!/^[0-9a-f-]{36}$/i.test(id)) throw notFound();
-    const result = await config.db.query<PublicationRecord>('SELECT * FROM publications WHERE id = $1', [id]);
+    const result = await config.db.query<PublicationRecord>(
+      `SELECT * FROM publications WHERE id=$1 AND ${publicationScopeSql('$2', '$3')}`,
+      [id, instanceId, config.audience],
+    );
     const record = result.rows[0];
     if (!record) throw notFound();
     if (forWrite && new Date(record.expires_at).getTime() <= Date.now()) throw notFound();
     return record;
+  }
+
+  function hasPublicationOrigin(record: PublicationRecord): boolean {
+    return (record.source_instance === null || record.source_instance === instanceId)
+      && (record.audience === null || record.audience === config.audience);
+  }
+
+  async function rejectActivePublicationEdit(tx: Queryable, id: string) {
+    const edit = await tx.query(
+      'SELECT 1 FROM plaza_publication_edit_claims WHERE publication_id=$1 AND expires_at > now() LIMIT 1', [id],
+    );
+    if (edit.rows.length) throw publicationEditInProgress();
   }
 
   async function authorizePublication(queryable: Queryable, record: PublicationRecord, viewerId?: string, bindNew = false) {
@@ -458,7 +478,7 @@ export function createService(config: ServiceConfig): PlazaService {
       }
       visited.add(nextId);
       const next = (await config.db.query<PublicationRecord>('SELECT * FROM publications WHERE id = $1', [nextId])).rows[0];
-      if (!next || next.replaces_publication_id !== current.id || next.actor_id !== record.actor_id) {
+      if (!next || !hasPublicationOrigin(next) || next.replaces_publication_id !== current.id || next.actor_id !== record.actor_id) {
         throw new DomainError(409, 'PUBLICATION_STATE_CONFLICT', '原预览替代链路不一致，无法自动恢复。');
       }
       const nextInput = getInput(next);
@@ -721,7 +741,7 @@ export function createService(config: ServiceConfig): PlazaService {
   async function preparePreview(
     record: PublicationRecord,
     source: LoadedSource,
-    options?: { verifyCaller?: boolean; retryCallerId?: string; onlyFromStatuses?: PublicationStatus[] },
+    options?: { verifyCaller?: boolean; retryCallerId?: string; onlyFromStatuses?: PublicationStatus[]; editClaimId?: string },
   ): Promise<PublicationRecord> {
     validateTagReuse(source.manifest.tags, await catalogTags(config.db, config.audience, ALL_APP_LIFECYCLE_STATUSES));
     for (const pack of source.distributions) await storeDistribution(distributionDir, pack, config.staticDir);
@@ -767,6 +787,15 @@ export function createService(config: ServiceConfig): PlazaService {
           throw new DomainError(409, 'PUBLICATION_STATE_CONFLICT', '未找到待替代的原发布预览。');
         }
         if (replaced.superseded_by_publication_id === locked.id) return;
+        if (options?.editClaimId) {
+          const claim = await tx.query(
+            'SELECT 1 FROM plaza_publication_edit_claims WHERE publication_id=$1 AND claim_id=$2 AND expires_at > clock_timestamp()',
+            [replaced.id, options.editClaimId],
+          );
+          if (!claim.rows.length) throw publicationEditInProgress();
+        } else {
+          await rejectActivePublicationEdit(tx, replaced.id);
+        }
         if (replaced.status !== 'preview_ready' || replaced.confirmed_at !== null || replaced.superseded_by_publication_id !== null) {
           throw new DomainError(409, 'PUBLICATION_STATE_CONFLICT', '原预览已开始确认或已被其他修订替代，请刷新后查看最新状态。');
         }
@@ -1113,6 +1142,7 @@ export function createService(config: ServiceConfig): PlazaService {
       if (current.status !== "preview_ready" || current.revision !== revision || current.digest !== digest) {
         throw new DomainError(409, "SOURCE_MISMATCH", "确认参数与当前预览修订或摘要不一致，请刷新预览。");
       }
+      await rejectActivePublicationEdit(tx, id);
       await tx.query('DELETE FROM plaza_publication_confirm_claims WHERE publication_id = $1 AND expires_at <= now()', [id]);
       const claimId = randomUUID();
       await tx.query(
@@ -1283,6 +1313,14 @@ export function createService(config: ServiceConfig): PlazaService {
         const expiry = new Date(now.getTime() + PUBLICATION_TTL_MS);
         const projectId = validateProjectId(input.projectId);
         const created = await config.db.transaction(async (tx) => {
+          if (origin?.uploadLeaseUntil) {
+            const operation = await tx.query(
+              `SELECT id FROM managed_publish_operations WHERE id=$1 AND cancelled_at IS NULL
+                AND active_lease_until=$2::timestamptz AND active_lease_until > clock_timestamp() FOR UPDATE`,
+              [origin.operationId, origin.uploadLeaseUntil],
+            );
+            if (!operation.rows.length) throw operationCancelled();
+          }
           const needExistingCheck = Boolean(origin?.replacesPublicationId) || Boolean(config.analytics && !origin);
           const hasExistingApp = needExistingCheck
             ? Boolean((await tx.query<{ id: string }>(
@@ -1303,8 +1341,8 @@ export function createService(config: ServiceConfig): PlazaService {
                id, actor_id, idempotency_digest, request_hash, submission, status, revision,
                candidate_app_id, token_ciphertext, token_iv, token_auth_tag,
                next_action, expires_at, created_at, updated_at, identity_required,
-               replaces_publication_id, replace_actor_user_id, managed_operation_id
-             ) VALUES ($1, $2, $3, $4, $5::jsonb, 'checking', 1, $6, $7, $8, $9, 'checking', $10, $11, $11, $12, $13, $14, $15)
+               replaces_publication_id, replace_actor_user_id, managed_operation_id, source_instance, audience
+             ) VALUES ($1, $2, $3, $4, $5::jsonb, 'checking', 1, $6, $7, $8, $9, 'checking', $10, $11, $11, $12, $13, $14, $15, $16, $17)
              ON CONFLICT (actor_id, idempotency_digest) DO NOTHING RETURNING *`,
             [
               publicationId,
@@ -1322,6 +1360,8 @@ export function createService(config: ServiceConfig): PlazaService {
               origin?.replacesPublicationId ?? null,
               origin?.replaceActorUserId ?? null,
               origin?.operationId ?? null,
+              instanceId,
+              config.audience,
             ],
           );
           if (inserted.rows[0]) {
@@ -1360,7 +1400,7 @@ export function createService(config: ServiceConfig): PlazaService {
             [actorId, idempotencyDigest],
           )).rows[0];
           if (!existing) throw new Error("Idempotency conflict row was not visible.");
-          if (existing.request_hash !== requestHash) {
+          if (!hasPublicationOrigin(existing) || existing.request_hash !== requestHash) {
             throw new DomainError(409, "IDEMPOTENCY_CONFLICT", "相同幂等键已用于不同的候选内容。");
           }
           return { record: existing, isNew: false };
@@ -1378,7 +1418,7 @@ export function createService(config: ServiceConfig): PlazaService {
 
         try {
           const source = await load();
-          const prepared = await preparePreview(created.record, source, { onlyFromStatuses: ['checking'] });
+          const prepared = await preparePreview(created.record, source, { onlyFromStatuses: ['checking'], editClaimId: origin?.editClaimId });
           const effective = await resolveSupersededPublication(prepared);
           const succeeded = effective.status === 'registered' || effective.status === 'preview_ready';
           await finishAttempt(created.record.id, submitAttempt, succeeded ? 'success' : 'failure', succeeded ? undefined : (effective.error_code || undefined));
@@ -1397,17 +1437,17 @@ export function createService(config: ServiceConfig): PlazaService {
     async managedReceipt(id, input) {
       await cleanupExpiredTokens();
       const record = (await config.db.query<PublicationRecord>("SELECT * FROM publications WHERE id = $1", [id])).rows[0];
-      if (!record || record.request_hash !== hashInput(input)) throw new DomainError(409, "MANAGED_SOURCE_CONFLICT", "原发布回执与本次固定来源不一致，已停止恢复。");
+      if (!record || !hasPublicationOrigin(record) || record.request_hash !== hashInput(input)) throw new DomainError(409, "MANAGED_SOURCE_CONFLICT", "原发布回执与本次固定来源不一致，已停止恢复。");
       const effective = await resolveSupersededPublication(record);
       // Preview expiry must not hide completed history after ownership and source checks.
       if (effective.status !== 'registered' && new Date(effective.expires_at).getTime() <= Date.now()) throw new DomainError(410, "PUBLICATION_EXPIRED", "原发布回执已过期，请保留记录并准备新的版本预览。");
       return supersededSubmitView(record, effective);
     },
 
-    async resumeCheckingPublication(id, input) {
+    async resumeCheckingPublication(id, input, editClaimId) {
       await cleanupExpiredTokens();
       const record = (await config.db.query<PublicationRecord>("SELECT * FROM publications WHERE id = $1", [id])).rows[0];
-      if (!record || record.request_hash !== hashInput(input)) {
+      if (!record || !hasPublicationOrigin(record) || record.request_hash !== hashInput(input)) {
         throw new DomainError(409, "MANAGED_SOURCE_CONFLICT", "原发布回执与本次固定来源不一致，已停止恢复。");
       }
       if (record.status !== 'registered' && new Date(record.expires_at).getTime() <= Date.now()) {
@@ -1419,7 +1459,7 @@ export function createService(config: ServiceConfig): PlazaService {
       }
       try {
         const source = await assertAuthorAndSource(record);
-        const prepared = await preparePreview(record, source, { onlyFromStatuses: ['checking'] });
+        const prepared = await preparePreview(record, source, { onlyFromStatuses: ['checking'], editClaimId });
         const effective = await resolveSupersededPublication(prepared);
         return supersededSubmitView(prepared, effective);
       } catch (error) {
@@ -1440,7 +1480,7 @@ export function createService(config: ServiceConfig): PlazaService {
         "SELECT * FROM publications WHERE actor_id = $1 AND idempotency_digest = $2",
         [actorId, idempotencyDigest],
       )).rows[0];
-      if (!record) return undefined;
+      if (!record || !hasPublicationOrigin(record)) return undefined;
       if (record.request_hash !== requestHash) {
         throw new DomainError(409, "IDEMPOTENCY_CONFLICT", "相同幂等键已用于不同的候选内容。");
       }
@@ -1497,19 +1537,25 @@ export function createService(config: ServiceConfig): PlazaService {
         const record = (await tx.query<PublicationRecord & { expired: boolean }>(
           'SELECT *, expires_at <= now() AS expired FROM publications WHERE id=$1 FOR UPDATE', [id],
         )).rows[0];
-        if (!record) throw notFound();
+        if (!record || !hasPublicationOrigin(record)) throw notFound();
+        const input = getInput(record);
+        const existingApp = await findAppByKey(tx, validateProjectId(input.projectId), input.appKey, true);
+        const scoped = await tx.query(
+          `SELECT id FROM publications WHERE id=$1 AND ${publicationScopeSql('$2', '$3')}`,
+          [id, instanceId, config.audience],
+        );
+        if (!scoped.rows.length) throw notFound();
         await authorizePublication(tx, record, viewerId);
         const claim = (await tx.query<{ user_id: string }>(
           'SELECT user_id FROM plaza_publication_actors WHERE publication_id=$1', [id],
         )).rows[0];
         if (viewerId) {
-          const input = getInput(record);
-          const app = await findAppByKey(tx, validateProjectId(input.projectId), input.appKey);
-          if (!app && claim?.user_id !== viewerId) throw notFound();
+          if (!existingApp && claim?.user_id !== viewerId) throw notFound();
         } else if (claim) {
           throw notFound();
         }
         if (record.status === 'cancelled') throw new DomainError(409, 'PUBLICATION_CANCELLED', '该发布候选已取消。');
+        await rejectActivePublicationEdit(tx, id);
         if (record.status === 'registered' || record.confirmed_at || (await tx.query(
           'SELECT 1 FROM plaza_publication_confirm_claims WHERE publication_id=$1 AND expires_at > now() LIMIT 1', [id],
         )).rows.length) {

@@ -18,10 +18,12 @@ test('author stats aggregate only managed apps and deduplicate detail sessions p
   const [owned, maintained, quiet, deleted, other] = await Promise.all(
     Array.from({ length: 5 }, (_, index) => seedTagCatalog(h.db, h.config.audience, ['统计测试'], index + 1)),
   );
+  const foreign = await seedTagCatalog(h.db, '另一个广场目录', ['统计测试'], 6);
   await h.db.query(`INSERT INTO plaza_app_access(app_id,owner_id,scope,maintainer_ids) VALUES
     ($1,$6,'all','{}'), ($2,$7,'self',ARRAY[$6]::uuid[]), ($3,$6,'self','{}'),
     ($4,$6,'self','{}'), ($5,$7,'all','{}')`,
   [owned.appId, maintained.appId, quiet.appId, deleted.appId, other.appId, owner.user.id, member.user.id]);
+  await h.db.query("INSERT INTO plaza_app_access(app_id,owner_id,scope) VALUES ($1,$2,'all')", [foreign.appId, owner.user.id]);
   await h.db.query(`INSERT INTO catalog_app_lifecycle(app_id,status,revision,updated_at) VALUES
     ($1,'offline',1,now()), ($2,'deleted',1,now())`, [maintained.appId, deleted.appId]);
 
@@ -48,6 +50,7 @@ test('author stats aggregate only managed apps and deduplicate detail sessions p
   await event('app_card_exposed', owned, { site: 'other' });
   await event('app_card_exposed', deleted);
   await event('app_card_exposed', other);
+  await event('app_card_exposed', foreign);
   await event('app_detail_viewed', owned, { session: sharedSession });
   await event('app_detail_viewed', owned, { session: sharedSession });
   await event('app_detail_viewed', maintained, { session: sharedSession });
@@ -63,7 +66,7 @@ test('author stats aggregate only managed apps and deduplicate detail sessions p
   await event('app_share_link_copied', maintained);
   await event('app_share_link_copied', owned, { attributes: { entryContext: 'management' } });
 
-  const result = await authorAppStats(h.db, settings, owner.user.id, '7d', now);
+  const result = await authorAppStats(h.db, settings, owner.user.id, h.config.audience, '7d', now);
   assert.equal(result.status, 'available');
   assert.deepEqual({ period: result.period, rangeDays: result.rangeDays, start: result.start, end: result.end },
     { period: '7d', rangeDays: 7, start: start7d, end: now.toISOString() });
@@ -84,21 +87,21 @@ test('author stats aggregate only managed apps and deduplicate detail sessions p
   ]);
 
   for (const [period, exposure] of [['30d', 2], ['90d', 3]] as const) {
-    const view = await authorAppStats(h.db, settings, owner.user.id, period, now);
+    const view = await authorAppStats(h.db, settings, owner.user.id, h.config.audience, period, now);
     assert.equal(view.status, 'available');
     assert.equal(view.summary.totalExposed, exposure);
   }
-  const memberView = await authorAppStats(h.db, settings, member.user.id, '7d', now);
+  const memberView = await authorAppStats(h.db, settings, member.user.id, h.config.audience, '7d', now);
   assert.equal(memberView.status, 'available');
   assert.deepEqual(new Set(memberView.items.map(item => item.id)), new Set([maintained.appId, other.appId]));
   assert.equal(memberView.summary.distinctDetailSessions, 2);
 
   await h.db.query("UPDATE plaza_app_access SET maintainer_ids='{}' WHERE app_id=$1", [maintained.appId]);
-  const revoked = await authorAppStats(h.db, settings, owner.user.id, '7d', now);
+  const revoked = await authorAppStats(h.db, settings, owner.user.id, h.config.audience, '7d', now);
   assert.equal(revoked.status, 'available');
   assert.deepEqual(revoked.items.map(item => item.id), [owned.appId, quiet.appId]);
   assert.equal(revoked.summary.totalShares, 0);
-  const empty = await authorAppStats(h.db, settings, randomUUID(), '7d', now);
+  const empty = await authorAppStats(h.db, settings, randomUUID(), h.config.audience, '7d', now);
   assert.equal(empty.status, 'available');
   assert.deepEqual(empty.items, []);
   assert.deepEqual(empty.summary, {
@@ -106,6 +109,10 @@ test('author stats aggregate only managed apps and deduplicate detail sessions p
     totalExposed: 0, distinctDetailSessions: 0, totalUsages: 0, totalShares: 0,
   });
   assert.equal(empty.days.length, 7);
+  const foreignView = await authorAppStats(h.db, settings, owner.user.id, '另一个广场目录', '7d', now);
+  assert.equal(foreignView.status, 'available');
+  assert.deepEqual(foreignView.items.map(item => item.id), [foreign.appId]);
+  assert.equal(foreignView.summary.totalExposed, 1);
 });
 
 test('author stats report the requested window when collection is unavailable', async t => {

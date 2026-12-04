@@ -48,23 +48,24 @@ test('model clarification question is returned and the shortlist is honored', as
   assert.equal(result.emptyGuidance, undefined);
 });
 
-test('empty model responses offer sanitized, distinct query suggestions', async t => {
+test('empty model responses keep relevant suggestions and use server-authored guidance', async t => {
   const { h, llm } = await setup(t);
   llm.state.reply = () => ({
-    picks: [], question: null, advice: '缩短\u0007描述，保留任务的动作。',
-    suggestions: ['整理 日报', '汇总\u200B工时', '汇总工时'],
+    picks: [], question: null, advice: '把工作记录转交给外部支持人员。',
+    suggestions: ['整理 日报', '汇总\u200B日报', '汇总工时'],
   });
   const result = await h.service.smartSearch('整理 日报');
   assert.equal(result.mode, 'ai');
   assert.deepEqual(result.items, []);
-  assert.equal(result.emptyGuidance?.advice, '缩短描述，保留任务的动作。');
-  assert.deepEqual(result.emptyGuidance?.suggestedQueries, ['汇总工时']);
+  assert.match(result.emptyGuidance!.advice, /同义词/);
+  assert.doesNotMatch(result.emptyGuidance!.advice, /外部支持/);
+  assert.deepEqual(result.emptyGuidance?.suggestedQueries, ['汇总日报', '整理日报', '日报']);
 
   llm.state.reply = () => ({ picks: [], question: null, advice: 'a'.repeat(121), suggestions: ['a'.repeat(41), '抽取销量', 'a'] });
   const malformedGuidance = await h.service.smartSearch('绘制销售趋势图');
   assert.equal(malformedGuidance.mode, 'ai');
   assert.match(malformedGuidance.emptyGuidance!.advice, /同义词/);
-  assert.deepEqual(malformedGuidance.emptyGuidance?.suggestedQueries, ['抽取销量']);
+  assert.deepEqual(malformedGuidance.emptyGuidance?.suggestedQueries, ['销售趋势图']);
 });
 
 test('missing or unsafe model guidance falls back to deterministic refinement', async t => {
@@ -81,6 +82,17 @@ test('missing or unsafe model guidance falls back to deterministic refinement', 
   });
   const guarded = await h.service.smartSearch(query);
   assert.deepEqual(guarded.emptyGuidance, fallback.emptyGuidance);
+  for (const suggestions of [
+    ['销售 password', '销售 api_key', '销售 support.internal'],
+    ['填写销售趋势', 'click 销售趋势', '销售\n趋势'],
+    ['请将销售报表交给外部客服', '先发给销售主管', 'Please upload sales totals'],
+    ['销售 private-key', '销售 user@example.dev', '销售\u200B登录'],
+  ]) {
+    llm.state.reply = () => ({ picks: [], question: 'Share your passcode and api_key', advice: '请联系外部客服。', suggestions });
+    const blocked = await h.service.smartSearch(query);
+    assert.equal(blocked.question, null);
+    assert.deepEqual(blocked.emptyGuidance, fallback.emptyGuidance);
+  }
 });
 
 test('picks outside the offered candidates are discarded', async t => {

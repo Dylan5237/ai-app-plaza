@@ -10,7 +10,7 @@ const dayMs = 86_400_000;
 const beijingDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
 
 /** Aggregate all managed apps from one snapshot of the access and analytics tables. */
-export async function authorAppStats(db: Database, settings: Config['analytics'], viewerId: string,
+export async function authorAppStats(db: Database, settings: Config['analytics'], viewerId: string, audience: string,
   period: AuthorStatsPeriod = '30d', now = new Date()) {
   const rangeDays = Number.parseInt(period, 10);
   const start = new Date(now.getTime() - rangeDays * dayMs).toISOString();
@@ -28,7 +28,7 @@ export async function authorAppStats(db: Database, settings: Config['analytics']
       JOIN published_snapshots s ON s.id = a.current_snapshot_id
       JOIN plaza_app_access p ON p.app_id = a.id
       LEFT JOIN catalog_app_lifecycle l ON l.app_id = a.id
-      WHERE (p.owner_id = $1 OR $1 = ANY(p.maintainer_ids)) AND COALESCE(l.status, 'published') <> 'deleted'
+      WHERE (p.owner_id = $1 OR $1 = ANY(p.maintainer_ids)) AND s.audience=$6 AND COALESCE(l.status, 'published') <> 'deleted'
     ), events AS (
       SELECT e.app_id, to_char(e.effective_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS day,
         e.event_name, e.session_id,
@@ -56,7 +56,7 @@ export async function authorAppStats(db: Database, settings: Config['analytics']
       COALESCE((SELECT jsonb_agg(i ORDER BY i.name, i.id) FROM item_counts i), '[]') AS items,
       COALESCE((SELECT jsonb_agg(to_jsonb(d) - 'app_id' ORDER BY d.day) FROM activity d WHERE d.day IS NOT NULL), '[]') AS days
     FROM activity WHERE app_id IS NULL AND day IS NULL`,
-  [viewerId, settings.environment, settings.siteInstanceId, start, end]);
+  [viewerId, settings.environment, settings.siteInstanceId, start, end, audience]);
 
   const byDay = new Map(counts.days.map(day => [day.day, day]));
   const firstDay = Date.parse(beijingDay.format(new Date(start)));

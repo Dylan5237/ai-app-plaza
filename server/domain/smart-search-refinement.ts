@@ -1,4 +1,4 @@
-import { sanitizeSearchGuidance, type SmartSearchAiRanking } from './smart-search-ai.js';
+import { sanitizeSearchGuidance, sanitizeSearchSuggestion, type SmartSearchAiRanking } from './smart-search-ai.js';
 import { tagKey } from './tags.js';
 
 export interface SmartSearchEmptyGuidance {
@@ -26,9 +26,8 @@ function queryOptions(query: string, options: string[]): string[] {
   const seen = new Set([tagKey(query)]);
   const suggestions: string[] = [];
   for (const option of options) {
-    if (option.length < 2 || option.length > 40) continue;
-    const text = sanitizeSearchGuidance(option, 40);
-    if (!text || text.length < 2 || !/\p{L}/u.test(text) || seen.has(tagKey(text))) continue;
+    const text = sanitizeSearchSuggestion(option);
+    if (!text || seen.has(tagKey(text))) continue;
     suggestions.push(text);
     seen.add(tagKey(text));
     if (suggestions.length === 3) break;
@@ -63,12 +62,20 @@ export function buildSmartSearchRefinement(
     .slice(0, 3)
     .map(({ tag }) => tag);
 
-  const modelQueries = queryOptions(query, model?.suggestions ?? []);
-  const fallbackQueries = queryOptions(query, [
+  const visibleTagKeys = new Set(visibleTags.map(tagKey));
+  const modelQueries = text ? (model?.suggestions ?? []).filter(option => {
+    const cleaned = sanitizeSearchSuggestion(option);
+    if (!cleaned) return false;
+    const key = tagKey(cleaned);
+    const words = taskWords(key);
+    return visibleTagKeys.has(key) || termKeys.some(term =>
+      /\p{Script=Han}/u.test(term) ? key.includes(term) : words.includes(term));
+  }) : [];
+  const fallbackQueries = [
     joinWords([action, topic]),
     topic,
     ...suggestedTags.map(tag => action && !tagKey(tag).includes(tagKey(action)) ? joinWords([action, tag]) : tag),
-  ]);
+  ];
   let advice = '目录中的应用可能用不同的词描述这项能力。试试只保留一个动作和一个对象，或用常见同义词重试。';
   if (!text) advice = '试试直接写出要完成的工作，补上一个具体动作和要处理的对象。';
   else if (withoutDetails !== text) advice = '试试先去掉具体日期、文件名或版本号，保留要做的动作和要处理的对象。';
@@ -76,8 +83,8 @@ export function buildSmartSearchRefinement(
   else if (text.length > 30 || firstClause !== withoutDetails.trim()) advice = '试试先去掉限定条件，把最重要的一个动作和对象作为关键词，找到候选后再确认细节。';
 
   return {
-    advice: model?.advice ?? advice,
-    suggestedQueries: modelQueries.length ? modelQueries : fallbackQueries,
+    advice,
+    suggestedQueries: queryOptions(query, [...modelQueries, ...fallbackQueries]),
     suggestedTags,
   };
 }
