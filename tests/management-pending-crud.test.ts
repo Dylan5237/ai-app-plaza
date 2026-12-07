@@ -332,6 +332,8 @@ test('identity pending reads and cancellation use publication claims and current
   const owned = await request('pending', 'owner');
   assert.equal(owned.statusCode, 200, owned.body);
   assert.deepEqual(new Set(owned.json().items.map((item: any) => item.id)), new Set([publication.id, boundOp]));
+  assert.equal(owned.json().items.find((item: any) => item.id === boundOp)?.name, seed.source.name);
+  assert.deepEqual((await request(`pending?kind=upload&query=${encodeURIComponent(seed.source.name)}`, 'owner')).json().items.map((row: any) => row.id), [boundOp]);
   assert.equal((await request('pending', 'admin')).json().total, 0);
   assert.deepEqual((await request('uploads', 'owner')).json().items.map((row: any) => row.id), [boundOp]);
   assert.equal((await request(`uploads/${firstOp}/cancel`, 'owner', 'POST')).statusCode, 404);

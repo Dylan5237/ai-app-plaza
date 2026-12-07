@@ -178,10 +178,13 @@ export function createPreviewAdministration(db: Database, options: {
           false AS recent
         FROM publications WHERE ${listBase} AND ${visibility}
         UNION ALL
-        SELECT operation.id, binding.app_key, operation.tag, NULL::jsonb,
+        SELECT operation.id, binding.app_key, operation.tag, s.manifest,
           operation.status, operation.created_at, operation.updated_at, NULL::timestamptz, NULL::text, NULL::text, NULL::text,
           'upload', 'uploading', false, false, false, false, ${uploadRecentSql}
         FROM managed_publish_operations operation JOIN managed_app_bindings binding ON binding.id=operation.binding_id
+        LEFT JOIN catalog_apps a ON a.instance_id=${instance ?? "''"}
+          AND a.project_id=COALESCE(operation.project_id, binding.project_id) AND a.app_key=binding.app_key
+        LEFT JOIN published_snapshots s ON s.id=a.current_snapshot_id AND s.audience=${audience}
         WHERE NOT (${uploadHasPublicationSql}) AND operation.cancelled_at IS NULL AND ${uploadAccess}
       ), matching AS (SELECT * FROM pending ${matchingQuery})`;
       const { page, pageSize } = filters;

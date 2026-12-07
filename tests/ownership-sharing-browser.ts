@@ -160,12 +160,18 @@ try {
     await uncertainDialog.getByText('待确认交接', { exact: true }).waitFor();
   };
   await ownerTransfer.click();
+  await uncertainDialog.getByRole('combobox', { name: '交接接收人' }).focus();
+  await page.keyboard.press('Escape');
+  await uncertainDialog.waitFor({ state: 'hidden' });
+  await ownerTransfer.click();
   await sendTransfer();
   await uncertainDialog.getByRole('button', { name: '取消交接', exact: true }).click();
   const cancelConfirmation = page.getByRole('dialog', { name: '取消负责人交接', exact: true });
   await cancelConfirmation.waitFor();
   assert.match(await cancelConfirmation.innerText(), /取消后负责人.*保持不变.*重新发起/);
   await cancelConfirmation.getByRole('button', { name: '返回', exact: true }).click();
+  await cancelConfirmation.waitFor({ state: 'hidden' });
+  assert.equal(await page.evaluate(() => Boolean(document.activeElement?.closest('.application-access-dialog'))), true, 'cancelling sub-confirm keeps focus inside transfer dialog');
   await uncertainDialog.getByRole('button', { name: '取消交接', exact: true }).click();
   await cancelConfirmation.getByRole('button', { name: '确认取消交接', exact: true }).click();
   await uncertainDialog.getByText('交接请求已取消。', { exact: true }).waitFor();
@@ -192,6 +198,8 @@ try {
   await receiver.getByRole('row').filter({ hasText: target.source.name }).getByRole('button', { name: '接受负责人职责', exact: true }).waitFor();
   await receiver.getByRole('link', { name: '回到我的应用' }).click();
   await receiver.waitForURL('**/plaza/admin');
+  await receiver.goto(`${h.origin}/plaza/admin#transfers`);
+  await receiver.getByTestId('legacy-transfer-hint').waitFor();
   const incoming = receiver.getByTestId('incoming-transfers');
   await incoming.getByText(target.source.name, { exact: true }).waitFor();
   assert.equal(await receiverTransfer.count(), 0, 'a receiver without maintenance sees the request before seeing the application itself');
@@ -298,6 +306,32 @@ try {
   allowResponse();
   await page.getByText('身份状态已变化，已停止下载。', { exact: true }).waitFor();
   assert.equal(delivered, 1, 'a late package response cannot download after logout');
+
+  const coldAdminContext = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  const coldAdmin = await coldAdminContext.newPage();
+  const coldAdminStatuses: Array<{ url: string; status: number }> = [];
+  coldAdmin.on('pageerror', error => errors.push(error.message));
+  coldAdmin.on('response', response => {
+    const path = new URL(response.url()).pathname;
+    if (path.includes('/api/management/') || path.includes('/api/access/')) coldAdminStatuses.push({ url: path, status: response.status() });
+  });
+  try {
+    await coldAdmin.goto(`${h.origin}/plaza/fixture/portal`);
+    await coldAdmin.evaluate(() => localStorage.setItem('fixture-sky-token', 'fixture-admin'));
+    await coldAdmin.goto(`${h.origin}/plaza/admin`);
+    await coldAdmin.getByText('超级管理员 · 天宫身份', { exact: true }).waitFor();
+    await coldAdmin.getByTestId('management-table').waitFor();
+    assert.deepEqual(coldAdminStatuses.filter(item => item.status >= 400), [], 'cold /admin entry waits for identity before loading management lists');
+    await coldAdmin.evaluate(() => localStorage.setItem('fixture-sky-token', 'fixture-member'));
+    await coldAdmin.goto(`${h.origin}/plaza/admin`);
+    await coldAdmin.getByRole('button', { name: '确认切换为天宫当前账号', exact: true }).click();
+    await coldAdmin.getByText('测试普通成员').waitFor();
+    await coldAdmin.getByTestId('management-table').waitFor();
+    assert.deepEqual(coldAdminStatuses.filter(item => item.status >= 400), [], 'switching account on /admin produces zero 401/409 loops on management APIs');
+  } finally {
+    await coldAdminContext.close();
+  }
+
   assert.deepEqual(errors, []);
   await writeFile('artifacts/ownership-sharing-browser.json', JSON.stringify({ status: 'PASS', environment: 'synthetic Tiangong and local PostgreSQL engine', checks: ['explicit legacy assignment preserves public audience', 'same-request recovery for uncertain sharing', 'current group membership', 'maintenance cannot delegate', 'receiver-confirmed ownership handoff', 'super administrator cannot read private body implicitly', 'administrator-only real dashboard', 'revocation clears displayed data and navigation', 'authenticated private package download and logout race', '390px layout'], errors }, null, 2));
   console.log('PASS: ownership, sharing, maintenance, role administration and real dashboard integration (synthetic Tiangong).');

@@ -6,6 +6,7 @@ import ApplicationMetadataEditor from '../components/ApplicationMetadataEditor.v
 import ManagementList from '../components/ManagementList.vue'
 import ApplicationAccessDialog from '../components/ApplicationAccessDialog.vue'
 const listState = reactive({ view: 'apps', query: '', status: 'all', kind: 'all', sort: 'updated_desc', pendingSort: 'updated_desc', page: 1, pageSize: 5 })
+const healthReady = ref(false)
 const managementEnabled = ref(false)
 const managementMode = ref('disabled')
 const editorAppId = ref('')
@@ -29,6 +30,7 @@ onMounted(async () => {
     managementEnabled.value = health.managementEnabled === true
     managementMode.value = ['local', 'intranet', 'identity'].includes(health.managementMode) ? health.managementMode : 'disabled'
   } catch { /* The list reports connection errors. */ }
+  finally { healthReady.value = true }
 })
 </script>
 
@@ -37,7 +39,7 @@ onMounted(async () => {
     <ToolDirectory management :management-enabled="managementEnabled">
       <template #management="{ openApp, openUpdate, openPublication, openCreate }">
         <ManagementList
-          ref="list" :state="listState" :management-enabled="managementEnabled" :management-mode="managementMode"
+          ref="list" :state="listState" :ready="healthReady" :management-enabled="managementEnabled" :management-mode="managementMode"
           :transfer-decision="access?.transferDecision"
           @open-access="openAccess" @open-transfer="openAccess($event, 'transfer')"
           @decide-transfer="(row, action) => access?.decideTransfer(row, action)"

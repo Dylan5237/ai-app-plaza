@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { apiRequest } from '../lib/api.js'
 import { uuid } from '../lib/analytics.js'
@@ -8,12 +8,15 @@ import { identity } from '../lib/identity.js'
 const props = defineProps({ appId: { type: String, default: '' }, initialSection: { type: String, default: 'sharing' } })
 const emit = defineEmits(['close', 'saved'])
 const current = ref(null), choices = ref({ users: [], groups: [] }), loading = ref(false), busy = ref(false)
+const dialogContent = ref(null)
 const section = ref('sharing'), scope = ref('self'), members = ref([]), groups = ref([]), maintainers = ref([]), receiver = ref('')
 const error = ref(''), notice = ref(''), uncertain = ref(false), conflict = ref(false)
 const transfer = ref(null), transferError = ref('')
 const transferDecision = reactive({ row: null, action: '', inDialog: false, busy: false, uncertain: false, error: '' })
 let pendingDecision = null
+let confirmingDecision = false
 let generation = 0, pending = null
+let openSelectCount = 0, suppressNextSelectEsc = false, activeSelectWrapper = null
 const label = person => `${person.name}${person.account ? `（${person.account}）` : ''}`
 const scopes = { all: '全体成员（公开，可未登录浏览）', members: '指定成员', groups: '指定小组', self: '仅自己' }
 const sorted = values => [...values].sort()
@@ -66,6 +69,7 @@ async function load(revalidating = false, acceptRevision = false) {
 watch([() => props.appId, () => props.initialSection], () => {
   pending = null; uncertain.value = false; conflict.value = false; error.value = ''; notice.value = ''
   transfer.value = null; transferError.value = ''
+  openSelectCount = 0; suppressNextSelectEsc = false; activeSelectWrapper = null
   if (!transferDecision.uncertain && !transferDecision.busy) transferDecision.error = ''
   section.value = props.initialSection === 'transfer' ? 'transfer' : 'sharing'
   load()
@@ -81,8 +85,49 @@ function requestClose() {
   if (uncertain.value || decisionUncertain.value) { ElMessage.warning('原请求结果尚未确认，请先重试同一请求，确认后再关闭。'); return }
   emit('close')
 }
-onMounted(() => window.addEventListener('focus', revalidate))
-onUnmounted(() => { generation++; window.removeEventListener('focus', revalidate) })
+function onSelectVisibleChange(visible) {
+  if (visible) {
+    openSelectCount++
+    suppressNextSelectEsc = true
+    activeSelectWrapper = document.activeElement?.closest('.el-select') || null
+  } else {
+    openSelectCount = Math.max(0, openSelectCount - 1)
+  }
+}
+function handleDialogFocusIn(event) {
+  const dialogEl = dialogContent.value?.closest('.el-dialog')
+  if (!dialogEl || !(event.target instanceof Element) || !dialogEl.contains(event.target)) return
+  if (event.target.closest('.el-select') !== activeSelectWrapper) {
+    suppressNextSelectEsc = false
+    activeSelectWrapper = null
+  }
+}
+function handleDialogEscape(event) {
+  if (event.key !== 'Escape' || !props.appId) return
+  if (document.querySelector('.el-message-box')) return
+  if (busy.value || uncertain.value || decisionBusy.value || decisionUncertain.value) return
+  if (openSelectCount > 0) return
+  const dialogEl = dialogContent.value?.closest('.el-dialog')
+  if (!dialogEl || !dialogEl.contains(document.activeElement)) return
+  if (suppressNextSelectEsc) {
+    suppressNextSelectEsc = false
+    return
+  }
+  event.preventDefault()
+  event.stopPropagation()
+  requestClose()
+}
+onMounted(() => {
+  window.addEventListener('focus', revalidate)
+  window.addEventListener('focusin', handleDialogFocusIn, true)
+  window.addEventListener('keydown', handleDialogEscape, true)
+})
+onUnmounted(() => {
+  generation++
+  window.removeEventListener('focus', revalidate)
+  window.removeEventListener('focusin', handleDialogFocusIn, true)
+  window.removeEventListener('keydown', handleDialogEscape, true)
+})
 async function save() {
   if (busy.value || decisionBusy.value || decisionUncertain.value || loading.value || conflict.value || !current.value || !valid.value || !changed.value && !uncertain.value) return
   const version = generation, id = props.appId
@@ -119,10 +164,11 @@ async function save() {
   } finally { busy.value = false }
 }
 async function decideTransfer(row, action) {
-  if (!row || busy.value || uncertain.value || transferDecision.busy) return
+  if (!row || busy.value || uncertain.value || transferDecision.busy || confirmingDecision) return
   if ((action === 'cancel' ? row.owner_id : row.receiver_id) !== identity.user?.id) return
   if (pendingDecision && (pendingDecision.row.id !== row.id || pendingDecision.action !== action)) return
-  Object.assign(transferDecision, { row, action, inDialog: Boolean(props.appId), busy: true, error: '' })
+  const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  Object.assign(transferDecision, { row, action, inDialog: Boolean(props.appId), error: '' })
   try {
     if (!pendingDecision) {
       if (action !== 'decline') {
@@ -130,19 +176,29 @@ async function decideTransfer(row, action) {
         const impact = accepting
           ? '接受后保留当前版本与分享范围。原负责人不自动保留维护权。接受后不能单方面撤销，需要现负责人重新发起交接。'
           : '取消后负责人和现有版本、分享范围保持不变。需要交接时可由负责人重新发起。'
+        confirmingDecision = true
         try {
           await ElMessageBox.confirm(`应用：${row.name}。 ${row.owner_name} → ${row.receiver_name}。 ${impact}`, accepting ? '接受负责人职责' : '取消负责人交接', {
             confirmButtonText: accepting ? '确认接受职责' : '确认取消交接', cancelButtonText: '返回', type: 'warning',
           })
         } catch {
           transferDecision.row = null
+          await nextTick()
+          if (returnFocus?.isConnected) returnFocus.focus()
+          else {
+            const dialogTarget = dialogContent.value?.closest('.el-dialog')
+            if (dialogTarget instanceof HTMLElement) { dialogTarget.setAttribute('tabindex', '-1'); dialogTarget.focus() }
+          }
           return
+        } finally {
+          confirmingDecision = false
         }
       }
       const requestId = uuid()
       if (!requestId) { transferDecision.error = '当前浏览器无法生成安全请求标识，请更换现代浏览器或通过 HTTPS 访问。'; return }
       pendingDecision = { row, action, body: { action, requestId, confirmed: true } }
     }
+    transferDecision.busy = true
     await apiRequest(`/api/access/transfers/${encodeURIComponent(row.id)}`, { method: 'POST', body: pendingDecision.body })
     pendingDecision = null
     transferDecision.uncertain = false
@@ -168,7 +224,7 @@ defineExpose({ decideTransfer, transferDecision })
 
 <template>
   <el-dialog :model-value="Boolean(appId)" title="应用归属与权限" width="min(680px, 92vw)" class="application-access-dialog" append-to-body :close-on-click-modal="false" :show-close="!busy && !uncertain && !decisionBusy && !decisionUncertain" :close-on-press-escape="!busy && !uncertain && !decisionBusy && !decisionUncertain" :before-close="beforeClose" @close="requestClose">
-    <div v-loading="loading" class="access-form">
+    <div ref="dialogContent" v-loading="loading" class="access-form">
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
       <p v-if="notice" role="status">{{ notice }}</p>
       <el-alert v-if="uncertain" title="原请求结果尚未确认。请重试同一请求，确认后再关闭此弹窗。" type="warning" :closable="false" show-icon />
@@ -195,12 +251,12 @@ defineExpose({ decideTransfer, transferDecision })
         <template v-if="current.canShare">
           <el-form label-position="top" :disabled="busy || uncertain || decisionBusy || decisionUncertain" @submit.prevent="save">
             <template v-if="section === 'sharing'">
-              <el-form-item label="谁可以浏览"><el-select v-model="scope" aria-label="分享范围"><el-option v-for="(name,key) in scopes" :key="key" :value="key" :label="name" /></el-select></el-form-item>
-              <el-form-item v-if="scope === 'members'" label="指定成员"><el-select v-model="members" multiple filterable aria-label="指定成员"><el-option v-for="person in choices.users" :key="person.id" :value="person.id" :label="label(person)" /></el-select></el-form-item>
-              <el-form-item v-if="scope === 'groups'" label="指定小组"><el-select v-model="groups" multiple filterable aria-label="指定小组"><el-option v-for="group in choices.groups" :key="group.id" :value="group.id" :label="group.name" /></el-select></el-form-item>
+              <el-form-item label="谁可以浏览"><el-select v-model="scope" aria-label="分享范围" @visible-change="onSelectVisibleChange"><el-option v-for="(name,key) in scopes" :key="key" :value="key" :label="name" /></el-select></el-form-item>
+              <el-form-item v-if="scope === 'members'" label="指定成员"><el-select v-model="members" multiple filterable aria-label="指定成员" @visible-change="onSelectVisibleChange"><el-option v-for="person in choices.users" :key="person.id" :value="person.id" :label="label(person)" /></el-select></el-form-item>
+              <el-form-item v-if="scope === 'groups'" label="指定小组"><el-select v-model="groups" multiple filterable aria-label="指定小组" @visible-change="onSelectVisibleChange"><el-option v-for="group in choices.groups" :key="group.id" :value="group.id" :label="group.name" /></el-select></el-form-item>
             </template>
-            <el-form-item v-else-if="section === 'maintainers'" label="应用维护者"><el-select v-model="maintainers" multiple filterable aria-label="应用维护者"><el-option v-for="person in choices.users.filter(item => item.id !== current.owner_id)" :key="person.id" :value="person.id" :label="label(person)" /></el-select></el-form-item>
-            <el-form-item v-else label="交接接收人"><el-select v-model="receiver" filterable aria-label="交接接收人"><el-option v-for="person in choices.users.filter(item => item.id !== current.owner_id)" :key="person.id" :value="person.id" :label="label(person)" /></el-select></el-form-item>
+            <el-form-item v-else-if="section === 'maintainers'" label="应用维护者"><el-select v-model="maintainers" multiple filterable aria-label="应用维护者" @visible-change="onSelectVisibleChange"><el-option v-for="person in choices.users.filter(item => item.id !== current.owner_id)" :key="person.id" :value="person.id" :label="label(person)" /></el-select></el-form-item>
+            <el-form-item v-else label="交接接收人"><el-select v-model="receiver" filterable aria-label="交接接收人" @visible-change="onSelectVisibleChange"><el-option v-for="person in choices.users.filter(item => item.id !== current.owner_id)" :key="person.id" :value="person.id" :label="label(person)" /></el-select></el-form-item>
           </el-form>
           <p class="access-impact" role="status">{{ effect }}</p>
         </template>

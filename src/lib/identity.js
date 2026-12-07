@@ -16,6 +16,7 @@ function suppress(value) {
   try { value ? sessionStorage.setItem(suppressionKey, '1') : sessionStorage.removeItem(suppressionKey) } catch { /* Optional storage. */ }
 }
 function clearUser(clearTickets = false, preserveCurrentRouteTickets = false) {
+  const hadUser = Boolean(identity.user)
   if (clearTickets) {
     syncPublicationTicketIdentity(null)
     clearMemoryPublicationTickets(preserveCurrentRouteTickets)
@@ -23,7 +24,8 @@ function clearUser(clearTickets = false, preserveCurrentRouteTickets = false) {
     lastUserId = null
     if (preserveCurrentRouteTickets) setPublicationTicketsSuspended(true)
   }
-  generation++; advanceIdentityRequests(); configureWebIdentity(false); identity.user = null; identity.busy = false; identity.retryable = false; identity.epoch++
+  generation++; advanceIdentityRequests(); configureWebIdentity(false); identity.user = null; identity.busy = false; identity.retryable = false
+  if (hadUser) identity.epoch++
 }
 function failed(error) {
   const switchedOrLoggedOut = error?.code === 'ACCOUNT_SWITCH_REQUIRED' || Boolean(lastUserId && !readPortalToken())
@@ -102,7 +104,10 @@ export async function initializeIdentity() {
   finally { if (current === generation) identity.busy = false }
 }
 
-window.addEventListener('plaza-identity-invalid', event => failed(event.detail))
+window.addEventListener('plaza-identity-invalid', event => {
+  if (identity.busy && !identity.user) return
+  failed(event.detail)
+})
 window.addEventListener('storage', event => {
   if (storageKey && (event.key === storageKey || event.key === null)) {
     if (!readPortalToken()) {

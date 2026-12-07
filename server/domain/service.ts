@@ -1627,7 +1627,7 @@ export function createService(config: ServiceConfig): PlazaService {
         const alternatives: string[] = [];
         for (const token of group) {
           params.push(token);
-          alternatives.push(tokenMatchPredicate(`$${params.length}`));
+          alternatives.push(options.managementSort ? managementTokenMatchPredicate(`$${params.length}`) : tokenMatchPredicate(`$${params.length}`));
         }
         filters.push(`(${alternatives.join(" OR ")})`);
       }
@@ -2028,6 +2028,22 @@ function tokenMatchPredicate(placeholder: string) {
     SELECT 1 FROM jsonb_array_elements_text(${EFFECTIVE_TAGS}) AS tag(value)
      WHERE position(${placeholder} in lower(normalize(tag.value, NFKC))) > 0
   ))`;
+}
+
+function managementTokenMatchPredicate(placeholder: string) {
+  return `(${tokenMatchPredicate(placeholder)}
+    OR position(${placeholder} in lower(normalize(a.app_key, NFKC))) > 0
+    OR EXISTS (
+      SELECT 1 FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(s.manifest->'maintainers') = 'array'
+             THEN s.manifest->'maintainers' ELSE '[]'::jsonb END
+      ) AS maintainer(value)
+       WHERE position(${placeholder} in lower(normalize(
+         CASE WHEN jsonb_typeof(maintainer.value) = 'string' THEN maintainer.value #>> '{}'
+              ELSE COALESCE(maintainer.value->>'name', '') || ' ' || COALESCE(maintainer.value->>'nameEn', '') END,
+         NFKC
+       ))) > 0
+    ))`;
 }
 
 function searchTokens(query: string): string[][] {

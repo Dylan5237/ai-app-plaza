@@ -12,6 +12,7 @@ const emit = defineEmits([
 ])
 const props = defineProps({
   state: { type: Object, required: true },
+  ready: { type: Boolean, default: true },
   managementEnabled: { type: Boolean, default: false },
   managementMode: { type: String, default: 'disabled' },
   transferDecision: { type: Object, default: null },
@@ -31,7 +32,14 @@ const loading = ref(false)
 const error = ref('')
 const mutating = ref('')
 const isApps = computed(() => ['apps', 'trash'].includes(view.value))
-const showTransfers = computed(() => view.value === 'apps' && props.managementMode === 'identity' && props.managementEnabled)
+const identityPending = computed(() => props.managementMode === 'identity' && !identity.user)
+const identityPendingTitle = computed(() => identity.busy
+  ? '正在核验天宫身份…'
+  : identity.switchRequired
+    ? '检测到天宫账号已切换，请在左侧身份区确认切换后管理本人应用。'
+    : '请先在左侧核验天宫身份后再管理本人应用。')
+const legacyTransferHint = ref(false)
+const showTransfers = computed(() => !identityPending.value && view.value === 'apps' && props.managementMode === 'identity' && props.managementEnabled)
 const incoming = computed(() => transfers.value.filter(row => row.receiver_id === identity.user?.id))
 const transferByApp = computed(() => new Map(transfers.value.map(row => [row.app_id, row])))
 let sequence = 0
@@ -50,7 +58,7 @@ function version(row) { const value = row.version || row.tag; return value ? (/^
 function stateLabel(row) { return isApps.value ? ({ published: '已上架', offline: '已下架', deleted: '已删除' })[row.lifecycle?.status || 'published'] : row.stageLabel }
 async function loadTransfers(current) {
   transferError.value = ''
-  if (!showTransfers.value) { transfers.value = []; return }
+  if (!props.ready || !showTransfers.value) { transfers.value = []; return }
   try {
     const response = await apiRequest('/api/access/transfers')
     if (current === sequence) transfers.value = response.items.filter(row => row.status === 'pending')
@@ -61,7 +69,12 @@ async function loadTransfers(current) {
   }
 }
 async function load() {
+  if (!props.ready) return
   const current = ++sequence
+  if (identityPending.value) {
+    rows.value = []; total.value = 0; transfers.value = []; transferError.value = ''; error.value = ''; loading.value = false
+    return
+  }
   loading.value = true
   error.value = ''
   const params = new URLSearchParams({ query: query.value.trim(), page: String(page.value), pageSize: String(pageSize.value) })
@@ -105,7 +118,7 @@ function updatePageSize(reload = true) {
   pageSize.value = capacity
   // Keep the current page across remounts and layout settling. View, query and
   // filter changes reset it explicitly; an out-of-range page is clamped after load.
-  if (reload) load()
+  if (reload && props.ready && !identityPending.value) load()
 }
 function scheduleLayout() {
   cancelAnimationFrame(layoutFrame)
@@ -158,9 +171,18 @@ async function changePending(row, action) {
   } finally { mutating.value = '' }
 }
 defineExpose({ reload: load })
-function revalidateAccess() { if (props.managementMode === 'identity' && !mutating.value) void load() }
-watch([() => props.managementEnabled, () => props.managementMode], load)
+function syncLegacyTransferHash() {
+  if (window.location.hash !== '#transfers') return
+  legacyTransferHint.value = true
+  if (view.value !== 'apps') {
+    view.value = 'apps'; query.value = ''; status.value = 'all'; kind.value = 'all'; page.value = 1
+  }
+}
+function revalidateAccess() { if (props.ready && props.managementMode === 'identity' && identity.user && !mutating.value) void load() }
+watch([() => props.ready, () => props.managementEnabled, () => props.managementMode, () => identity.user?.id], load)
 onMounted(async () => {
+  syncLegacyTransferHash()
+  window.addEventListener('hashchange', syncLegacyTransferHash)
   window.addEventListener('focus', revalidateAccess)
   await nextTick()
   updatePageSize(false)
@@ -169,17 +191,19 @@ onMounted(async () => {
   layoutObserver.observe(footer.value)
   load()
 })
-onUnmounted(() => { ++sequence; window.removeEventListener('focus', revalidateAccess); layoutObserver?.disconnect(); cancelAnimationFrame(layoutFrame) })
+onUnmounted(() => { ++sequence; window.removeEventListener('hashchange', syncLegacyTransferHash); window.removeEventListener('focus', revalidateAccess); layoutObserver?.disconnect(); cancelAnimationFrame(layoutFrame) })
 
 </script>
 
 <template>
   <main class="management-main">
-    <div class="management-heading"><div><h1>{{ title }}</h1><p>{{ description }}</p></div><div class="management-heading-actions"><span v-if="managementMode === 'local'" class="local-label">本地集成版本</span><span v-else-if="managementMode === 'intranet'" class="local-label">内网管理</span><el-button v-if="managementEnabled" type="primary" data-testid="management-create" @click="emit('open-create')">{{ isApps ? '新增应用' : '发布应用' }}</el-button></div></div>
+    <div class="management-heading"><div><h1>{{ title }}</h1><p>{{ description }}</p></div><div class="management-heading-actions"><span v-if="managementMode === 'local'" class="local-label">本地集成版本</span><span v-else-if="managementMode === 'intranet'" class="local-label">内网管理</span><el-button v-if="managementEnabled && !identityPending" type="primary" data-testid="management-create" @click="emit('open-create')">{{ isApps ? '新增应用' : '发布应用' }}</el-button></div></div>
     <nav class="management-tabs" aria-label="后台管理视图">
-      <button v-for="item in [['apps','应用管理'],['publications','待收录与更新'],['trash','回收站']]" :key="item[0]" type="button" :disabled="!managementEnabled && item[0] !== 'apps'" :class="{ active: view === item[0] }" :data-testid="`management-tab-${item[0]}`" @click="changeView(item[0])">{{ item[1] }}</button>
+      <button v-for="item in [['apps','应用管理'],['publications','待收录与更新'],['trash','回收站']]" :key="item[0]" type="button" :disabled="(!managementEnabled || identityPending) && item[0] !== 'apps'" :class="{ active: view === item[0] }" :data-testid="`management-tab-${item[0]}`" @click="changeView(item[0])">{{ item[1] }}</button>
     </nav>
-    <el-alert v-if="!managementEnabled" class="management-alert" title="管理写入尚未启用，当前仅可查看应用。" description="本地试用可设置 PLAZA_LOCAL_MANAGEMENT=1；受信任的内网部署可设置 PLAZA_INTRANET_MANAGEMENT=1 并使用 RFC1918 私网 IPv4 门户地址。" type="info" :closable="false" />
+    <el-alert v-if="ready && !managementEnabled" class="management-alert" title="管理写入尚未启用，当前仅可查看应用。" description="本地试用可设置 PLAZA_LOCAL_MANAGEMENT=1；受信任的内网部署可设置 PLAZA_INTRANET_MANAGEMENT=1 并使用 RFC1918 私网 IPv4 门户地址。" type="info" :closable="false" />
+    <el-alert v-else-if="ready && identityPending" class="management-alert" :title="identityPendingTitle" :type="identity.switchRequired ? 'warning' : 'info'" :closable="false" show-icon data-testid="management-identity-pending" />
+    <el-alert v-if="legacyTransferHint && !identityPending" class="management-alert" title="应用交接已迁入「我的应用」" description="待你处理的交接请求展示在上方；发起或取消交接请点击对应应用行的「应用交接」。" type="info" show-icon data-testid="legacy-transfer-hint" @close="legacyTransferHint = false" />
     <section v-if="showTransfers && incoming.length" class="incoming-transfers" data-testid="incoming-transfers" aria-labelledby="incoming-transfers-title">
       <h2 id="incoming-transfers-title">待你处理的交接请求</h2>
       <div v-for="row in incoming" :key="row.id" class="incoming-transfer">
@@ -223,20 +247,20 @@ onUnmounted(() => { ++sequence; window.removeEventListener('focus', revalidateAc
         <el-table-column v-if="!isApps" label="类型" width="124"><template #default="{ row }">
           <el-tag effect="plain" :type="row.recordKind === 'upload' ? 'info' : 'primary'">{{ row.recordKind === 'upload' ? '上传占位' : '待确认预览' }}</el-tag>
         </template></el-table-column>
-        <el-table-column label="应用" min-width="190"><template #default="{ row }"><div class="record-app">
+        <el-table-column label="应用" min-width="168"><template #default="{ row }"><div class="record-app">
           <button v-if="isApps" type="button" :title="name(row)" class="record-name" @click="emit('open-app', row.id)">{{ name(row) }}</button>
           <strong v-else-if="name(row) !== key(row)" :title="name(row)">{{ name(row) }}</strong>
           <span :title="key(row)" :class="{ 'record-key-name': !isApps && name(row) === key(row) }">{{ key(row) }}</span>
           <small v-if="showTransfers && transferByApp.has(row.id)" class="transfer-state">{{ transferByApp.get(row.id).receiver_id === identity.user?.id ? '待你接收' : '交接待确认' }}</small>
         </div></template></el-table-column>
-        <el-table-column label="版本" min-width="80" show-overflow-tooltip><template #default="{ row }">{{ version(row) }}</template></el-table-column>
-        <el-table-column :label="isApps ? '作者' : '维护者'" min-width="104" show-overflow-tooltip><template #default="{ row }">{{ authors(row) }}</template></el-table-column>
-        <el-table-column label="状态" min-width="104"><template #default="{ row }">
+        <el-table-column label="版本" min-width="72" show-overflow-tooltip><template #default="{ row }">{{ version(row) }}</template></el-table-column>
+        <el-table-column :label="isApps ? '作者' : '维护者'" min-width="88" show-overflow-tooltip><template #default="{ row }">{{ authors(row) }}</template></el-table-column>
+        <el-table-column label="状态" min-width="82"><template #default="{ row }">
           <el-tag :type="row.expired || row.status === 'failed' ? 'warning' : 'info'" effect="light">{{ stateLabel(row) }}</el-tag>
           <small v-if="row.inProgress" class="record-reason">上传处理中</small>
         </template></el-table-column>
-        <el-table-column label="更新时间" min-width="150" show-overflow-tooltip><template #default="{ row }">{{ date(row.updatedAt || row.createdAt) }}</template></el-table-column>
-        <el-table-column label="操作" :width="isApps ? managementMode === 'identity' ? 430 : 340 : 310"><template #default="{ row }"><div class="management-actions">
+        <el-table-column label="更新时间" min-width="136" show-overflow-tooltip><template #default="{ row }">{{ date(row.updatedAt || row.createdAt) }}</template></el-table-column>
+        <el-table-column label="操作" :width="isApps ? managementMode === 'identity' ? 400 : 340 : 310"><template #default="{ row }"><div class="management-actions">
           <template v-if="isApps">
             <el-button link type="primary" :data-testid="`management-detail-${row.id}`" @click="emit('open-app', row.id)">详情</el-button>
             <el-button v-if="managementMode === 'identity'" link type="primary" :disabled="transferDecision?.busy || transferDecision?.uncertain" @click="emit('open-access', row.id)">归属与权限</el-button>
@@ -318,9 +342,9 @@ onUnmounted(() => { ++sequence; window.removeEventListener('focus', revalidateAc
 .upload-progress { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; }
 .upload-progress dt { color: var(--plaza-muted); }
 .upload-progress dd { margin: 0; overflow-wrap: anywhere; }
-.management-actions { display: flex; gap: 6px 10px; align-items: center; flex-wrap: wrap; }
+.management-actions { display: flex; gap: 4px 8px; align-items: center; flex-wrap: wrap; }
 .management-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.management-actions :deep(.el-button) { font-size: 12px; }
+.management-actions :deep(.el-button) { font-size: 12px; padding: 0 2px; }
 .management-footer { position: relative; display: flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 12px; min-height: 48px; padding: 0 16px; border-top: 1px solid rgb(32 42 59 / .06); color: var(--plaza-muted); font-size: 11.5px; line-height: 18px; }
 .management-pager { display: flex; min-height: 30px; align-items: center; justify-content: center; }
 .management-footer > span { position: absolute; left: 16px; }

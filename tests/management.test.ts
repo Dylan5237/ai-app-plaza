@@ -202,6 +202,8 @@ test('management sorts globally by displayed update time or name and preserves p
   }
   assert.equal((await get('/api/management/apps?sort=updated')).statusCode, 400);
   assert.equal((await get('/api/apps?sort=updated_desc')).statusCode, 400);
+  assert.equal((await get(`/api/management/apps?query=${encodeURIComponent(seeds[0]!.source.appKey)}`)).json().items[0]?.id, seeds[0]!.appId);
+  assert.equal((await get(`/api/management/apps?query=${encodeURIComponent(String(seeds[0]!.source.maintainers[0]?.name || ''))}`)).json().total, 3);
   const publicLatest = await get('/api/apps?sort=updated');
   assert.deepEqual(publicLatest.json().items.map((item: any) => item.id), [beta, seeds[0]!.appId, seeds[2]!.appId]);
   assert.equal(publicLatest.json().items[0].updatedAt, '2026-03-03T00:00:00.000Z');

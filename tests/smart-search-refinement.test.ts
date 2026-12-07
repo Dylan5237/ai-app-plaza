@@ -42,6 +42,8 @@ test('refinement accepts related visible tags and task terms, filters unrelated 
 
   const conjunction = buildSmartSearchRefinement('申领2026-12-01差旅餐补报销.xlsx并核验发票税额', []);
   assert.ok(conjunction.suggestedQueries.every(item => !/^(?:并|且|以及|的)/.test(item)));
+  assert.ok(conjunction.suggestedQueries.some(item => item.includes('差旅餐补报销')), 'retains primary Chinese task subject from filename');
+  assert.ok(conjunction.suggestedQueries.includes('核验发票税额'));
 });
 
 test('published tags in basic-mode guidance follow the current viewer’s catalog permissions', async t => {
