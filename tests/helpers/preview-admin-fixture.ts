@@ -16,9 +16,9 @@ export async function startPreviewAdminFixture() {
       const expired = index === 2;
       const preview = status === 'checking' ? null : { ...pending.preview, manifest: { ...data, name: expired ? '本地验证：过期预览' : `本地验证：应用 ${index + 1}`, maintainers: [{ name: '验证作者乙', nameEn: 'Fixture B' }] } };
       await h.db.query(`INSERT INTO publications (id, actor_id, idempotency_digest, request_hash, submission, status,
-        candidate_app_id, preview_jsonb, next_action, expires_at, created_at, updated_at, error_code, error_message)
-        VALUES ($1, 'fixture-author-b', $2, 'fixture', $3::jsonb, $4, $5, $6::jsonb, 'confirm', $7, now(), now(), $8, $9)`,
-      [randomUUID(), randomUUID(), JSON.stringify({ appKey: `fixture-preview-${index + 1}` }), status, randomUUID(), JSON.stringify(preview), new Date(Date.now() + (expired ? -3600000 : 3600000)), status === 'failed' ? 'SOURCE_UNAVAILABLE' : null, status === 'failed' ? '本地验证：来源暂不可用' : null]);
+        candidate_app_id, preview_jsonb, next_action, expires_at, created_at, updated_at, error_code, error_message, source_instance, audience)
+        VALUES ($1, 'fixture-author-b', $2, 'fixture', $3::jsonb, $4, $5, $6::jsonb, 'confirm', $7, now(), now(), $8, $9, $10, $11)`,
+      [randomUUID(), randomUUID(), JSON.stringify({ appKey: `fixture-preview-${index + 1}` }), status, randomUUID(), JSON.stringify(preview), new Date(Date.now() + (expired ? -3600000 : 3600000)), status === 'failed' ? 'SOURCE_UNAVAILABLE' : null, status === 'failed' ? '本地验证：来源暂不可用' : null, h.gitlab.url.replace(/\/+$/, ''), h.config.audience]);
     }
     return h;
   } catch (error) { await h.close(); throw error; }

@@ -2,12 +2,12 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { createApp } from '../../server/app.js';
-import { openDatabase } from '../../server/domain/database.js';
+import { openDatabase, type Database } from '../../server/domain/database.js';
 import { tiangongConfig } from '../../server/domain/tiangong-identity.js';
 import { startGitLabFixture } from './gitlab-fixture.js';
 import type { Config } from '../../server/config.js';
 
-export async function startIdentityHarness(basePath = '', options: { analytics?: boolean; rateLimit?: boolean; trustedProxyIp?: string; superAdminAccount?: string; smartSearchAi?: Config['smartSearchAi'] } = {}) {
+export async function startIdentityHarness(basePath = '', options: { analytics?: boolean; rateLimit?: boolean; trustedProxyIp?: string; superAdminAccount?: string; smartSearchAi?: Config['smartSearchAi']; db?: Database } = {}) {
   const users: Record<string, any> = {
     'fixture-admin': { userId: '9223372036854775807', tenantId: null, userName: '测试名册管理员', account: 'fixture.admin', enabled: true, isAnonymous: false, userTypeCode: '03' },
     'fixture-member': { userId: '9223372036854775806', tenantId: '12', userName: '测试普通成员', account: 'fixture.member', enabled: true, isAnonymous: false, userTypeCode: '04' },
@@ -36,7 +36,7 @@ export async function startIdentityHarness(basePath = '', options: { analytics?:
   const port = (probe.address() as AddressInfo).port;
   await new Promise<void>(done => probe.close(() => done()));
   const gitlab = await startGitLabFixture();
-  const db = await openDatabase({ path: 'memory://' });
+  const db = options.db ?? await openDatabase({ path: 'memory://' });
   const origin = `http://127.0.0.1:${port}`;
   const config = { host: '127.0.0.1', port, publicOrigin: origin, gitlabUrl: gitlab.url,
     secret: 'fixture-only-identity-test-secret-0000', dataDir: '', local: true,

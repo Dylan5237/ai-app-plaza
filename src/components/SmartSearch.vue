@@ -115,7 +115,7 @@ async function runSearch(text, display = text, followUp = false, suggested = fal
     const resultSetId = uuid()
     // A pending question replaces the empty state: the task is not concluded yet.
     if (!result.items?.length && !question) {
-      messages.value.push({ kind: 'empty', taskSummary: display, payload: text, resultSetId, followUp, suggested })
+      messages.value.push({ kind: 'empty', taskSummary: display, payload: text, resultSetId, followUp, suggested, guidance: result.emptyGuidance })
       emit('results', [], resultSetId)
     } else if (result.items?.length) {
       messages.value.push({
@@ -162,8 +162,12 @@ function applySuggestion(text) {
   // A suggestion starts a fresh task; it must not inherit a pending question.
   pendingQuestionTask = null
   if (task.value.trim()) {
-    // Never discard an unsubmitted draft: place the suggestion in the composer instead.
-    task.value = text
+    // Keep the draft and let the user review the added keywords before submitting.
+    if (task.value.trim() !== text) {
+      const combined = `${task.value.trimEnd()} ${text}`
+      if (combined.length <= 200) task.value = combined
+      else ElMessage.info('输入已接近 200 字，缩短草稿后可以加入建议。')
+    }
     void nextTick(() => input.value?.focus())
     return
   }
@@ -228,7 +232,13 @@ async function revalidateResults() {
     else candidates.push(candidate)
   }
   if (!dropped && !updated) return
-  if (!candidates.length) messages.value[index] = { kind: 'empty', taskSummary: message.taskSummary, payload: message.payload, resultSetId: message.resultSetId, followUp: message.followUp, suggested: message.suggested }
+  if (!candidates.length) {
+    messages.value[index] = {
+      kind: 'empty', taskSummary: message.taskSummary, payload: message.payload, resultSetId: message.resultSetId,
+      followUp: message.followUp, suggested: message.suggested,
+      guidance: { advice: '这轮结果里的应用当前已无法查看。可以用更宽泛的关键词重新检索，或回到目录浏览。' },
+    }
+  }
   else message.candidates = candidates
   // Keep the original result-set id so refreshed exposures stay linked to the completion event.
   emit('results', candidates.map(candidate => candidate.app), message.resultSetId)
@@ -287,7 +297,23 @@ defineExpose({ syncApp })
 
         <div v-else-if="m.kind === 'empty'" class="msg assistant" :class="{ stale: draftDirty() && i === messages.length - 1 }">
           <div class="msg-label"><small>广场助手</small></div>
-          <p class="msg-text">当前可见的上架应用中没有匹配结果。可以调整任务描述，或回到目录按标签浏览。</p>
+          <p class="msg-text">当前可见的上架应用中没有匹配结果。</p>
+          <div class="empty-guidance" data-testid="empty-search-guidance">
+            <p class="msg-text">{{ m.guidance?.advice || '试试只保留一个动作和要处理的对象，或回到目录按标签浏览。' }}</p>
+            <template v-if="m.guidance?.suggestedQueries?.length">
+              <p class="guidance-label">试试换这些关键词继续找</p>
+              <p class="reason-hint">均为改词建议，不代表已有对应应用</p>
+              <div class="guidance-chips">
+                <button v-for="query in m.guidance.suggestedQueries" :key="query" type="button" class="suggested-prompt" data-testid="empty-search-suggestion" :disabled="searching" @click="applySuggestion(query)">{{ query }}</button>
+              </div>
+            </template>
+            <template v-if="m.guidance?.suggestedTags?.length">
+              <p class="guidance-label">按相关标签浏览目录</p>
+              <div class="guidance-chips">
+                <button v-for="tag in m.guidance.suggestedTags" :key="tag" type="button" class="suggested-prompt" data-testid="empty-search-tag" :aria-label="`按标签 ${tag} 筛选`" @click="emit('tag', tag)">{{ tag }}</button>
+              </div>
+            </template>
+          </div>
           <div class="inline-actions"><span v-if="draftDirty() && i === messages.length - 1" class="stale-tag">上一轮结果</span><el-button text size="small" @click="editTask(m.taskSummary)">调整描述</el-button><el-button text size="small" @click="emit('return')">回到目录</el-button></div>
           <div v-if="demandFormFor === i" class="demand-form">
             <el-input v-model="demandText" type="textarea" :rows="2" maxlength="200" show-word-limit placeholder="一句话描述你想完成的工作，例如：帮我汇总每周门诊量" aria-label="想完成的工作" data-testid="demand-description" />
@@ -374,6 +400,11 @@ defineExpose({ syncApp })
 .msg-label { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--plaza-muted); }
 .msg-label small { font-size: 11px; }
 .msg-text { margin: 5px 0; color: var(--plaza-text); font-size: 14px; line-height: 1.8; overflow-wrap: anywhere; }
+.empty-guidance { margin: 8px 0; }
+.guidance-label { margin: 12px 0 0; color: var(--plaza-ink); font-size: 13px; font-weight: 600; }
+.guidance-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.guidance-chips button { max-width: 100%; overflow-wrap: anywhere; }
+.guidance-chips button:disabled { opacity: .6; cursor: default; }
 .inline-actions { display: flex; gap: 4px; margin-top: 8px; }
 .demand-form { display: grid; gap: 8px; margin-top: 10px; max-width: 560px; }
 .demand-actions { display: flex; justify-content: flex-end; gap: 8px; }

@@ -31,6 +31,7 @@ export function registerManagementLifecycle(
       page: z.coerce.number().int().min(1).max(100_000).default(1),
       pageSize: z.coerce.number().int().min(1).max(100).default(8),
       status: z.enum(['published', 'offline', 'deleted', 'all']).default('all'),
+      sort: z.enum(['updated_desc', 'updated_asc', 'name_asc', 'name_desc']).default('updated_desc'),
     }).strict().parse(request.query);
     const tags = typeof options.tags === 'string' ? [options.tags] : options.tags ?? [];
     if (tags.length > 12 || tags.some(tag => [...tag].length > 32)) {
@@ -43,6 +44,7 @@ export function registerManagementLifecycle(
       pageSize: options.pageSize,
       includeHidden: true,
       lifecycleStatus: options.status,
+      managementSort: options.sort,
       viewerId: request.plazaUserId, management: !!config.tiangong,
     });
   });

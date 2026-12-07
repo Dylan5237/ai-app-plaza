@@ -10,13 +10,15 @@ import { MANAGED_GITLAB_TOKEN, startManagedGitLabFixture } from "./helpers/manag
 import { seedTagCatalog } from './helpers/tag-catalog.js';
 
 const SECRET = "managed-publisher-test-secret-with-at-least-32-bytes";
+const AUDIENCE = "测试内网";
 
 async function startManagedHarness(initialDefaultBranch: string | null = null) {
   const db = await openDatabase({ path: "memory://" });
   const gitlab = await startManagedGitLabFixture(initialDefaultBranch);
-  const service = createService({ db, gitlabUrl: gitlab.url, publicOrigin: "http://127.0.0.1:3000", secret: SECRET, audience: "测试内网" });
+  const service = createService({ db, gitlabUrl: gitlab.url, publicOrigin: "http://127.0.0.1:3000", secret: SECRET, audience: AUDIENCE });
   const publisher = createManagedPublisher({
     db,
+    audience: AUDIENCE,
     gitlabUrl: gitlab.url,
     gitlabToken: MANAGED_GITLAB_TOKEN,
     groupId: "63",
@@ -167,7 +169,7 @@ test("same-key restart resumes an empty project_ready operation with a configure
   assert.equal(project.default_branch, "main");
   assert.equal(project.commits.size, 0);
   assert.equal(project.branches.size, 0);
-  const restarted = createManagedPublisher({ db: h.db, service: h.service, gitlabUrl: h.gitlab.url, gitlabToken: MANAGED_GITLAB_TOKEN, groupId: "63", secret: SECRET });
+  const restarted = createManagedPublisher({ db: h.db, audience: AUDIENCE, service: h.service, gitlabUrl: h.gitlab.url, gitlabToken: MANAGED_GITLAB_TOKEN, groupId: "63", secret: SECRET });
   const recovered = await restarted.submit(bundle, key, "empty-configured-restart-0001");
   assert.equal(recovered.status, "preview_ready");
   const after = (await h.db.query("SELECT * FROM managed_publish_operations WHERE id = $1", [before.id])).rows[0]!;
@@ -245,7 +247,7 @@ test("same-key restart repairs a persisted project_ready operation with no base 
   assert.equal(before.status, "project_ready");
   assert.equal(before.commit_sha, null);
   assert.ok(!project.branches.has(before.branch));
-  const restarted = createManagedPublisher({ db: h.db, service: h.service, gitlabUrl: h.gitlab.url, gitlabToken: MANAGED_GITLAB_TOKEN, groupId: "63", secret: SECRET });
+  const restarted = createManagedPublisher({ db: h.db, audience: AUDIENCE, service: h.service, gitlabUrl: h.gitlab.url, gitlabToken: MANAGED_GITLAB_TOKEN, groupId: "63", secret: SECRET });
   const result = await restarted.submit(input, key, "legacy-failed-revision-0001");
   assert.equal(result.status, "preview_ready");
   const after = (await h.db.query("SELECT * FROM managed_publish_operations WHERE id = $1", [before.id])).rows[0]!;

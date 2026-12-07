@@ -1142,6 +1142,16 @@ async function recordPublicationPreviewViewed(id, result) {
 
 async function loadPublication(id = publicationId.value, { revalidating = publication.value?.id === id } = {}) {
   if (!id) return
+  if (props.management && identity.enabled && !identity.user) {
+    publication.value = null
+    publicationExpiredOnServer.value = false
+    publicationEditorOpen.value = false
+    publicationEditorToken.value = ''
+    publicationEditorPending.value = false
+    publicationLoading.value = false
+    publicationError.value = identity.busy ? '正在核验天宫身份…' : '请先在左侧核验天宫身份后再查看该发布预览。'
+    return
+  }
   const sequence = ++publicationRequestSequence
   const current = () => sequence === publicationRequestSequence && publicationId.value === id
   const storageFallback = !props.management && hasTicketStorageFallback(id)

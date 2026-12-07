@@ -1,14 +1,20 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { apiRequest } from '../lib/api.js'
 import { uuid } from '../lib/analytics.js'
+import { identity } from '../lib/identity.js'
 
-const props = defineProps({ appId: { type: String, default: '' } })
+const props = defineProps({ appId: { type: String, default: '' }, initialSection: { type: String, default: 'sharing' } })
 const emit = defineEmits(['close', 'saved'])
 const current = ref(null), choices = ref({ users: [], groups: [] }), loading = ref(false), busy = ref(false)
+const dialogContent = ref(null)
 const section = ref('sharing'), scope = ref('self'), members = ref([]), groups = ref([]), maintainers = ref([]), receiver = ref('')
 const error = ref(''), notice = ref(''), uncertain = ref(false), conflict = ref(false)
+const transfer = ref(null), transferError = ref('')
+const transferDecision = reactive({ row: null, action: '', inDialog: false, busy: false, uncertain: false, error: '' })
+let pendingDecision = null
+let confirmingDecision = false
 let generation = 0, pending = null
 const label = person => `${person.name}${person.account ? `（${person.account}）` : ''}`
 const scopes = { all: '全体成员（公开，可未登录浏览）', members: '指定成员', groups: '指定小组', self: '仅自己' }
@@ -34,35 +40,75 @@ const effect = computed(() => section.value === 'sharing'
     : '接收人接受前，负责人保持不变。接受后保留版本与分享；原负责人不自动保留维护权限，发布凭据需重新核对。')
 async function load(revalidating = false, acceptRevision = false) {
   const version = ++generation, id = props.appId
-  if (!id) { current.value = null; return }
+  if (!id) { current.value = null; transfer.value = null; loading.value = false; return }
   if (!revalidating) current.value = null
   loading.value = true
   try {
-    const data = await apiRequest(`/api/access/apps/${id}`)
+    const [data, transferResult] = await Promise.all([
+      apiRequest(`/api/access/apps/${id}`),
+      apiRequest('/api/access/transfers').catch(error => ({ error: error.message })),
+    ])
     const options = data.canShare ? await apiRequest(`/api/access/candidates?appId=${id}`) : { users: data.people, groups: data.groups }
     if (version !== generation || id !== props.appId) return
     const preserveDraft = revalidating && current.value && (changed.value || acceptRevision) && data.canShare
     current.value = preserveDraft && !acceptRevision ? { ...data, revision: current.value.revision } : data; choices.value = options
+    transfer.value = transferResult.items?.find(row => row.app_id === id && row.status === 'pending') || null
+    transferError.value = transferResult.error || ''
     if (!preserveDraft) { scope.value = data.scope; members.value = [...data.member_ids]; groups.value = [...data.group_ids]; maintainers.value = [...data.maintainer_ids]; receiver.value = '' }
     if (acceptRevision) conflict.value = false
     return true
-  } catch (err) { if (version === generation) { if ([401, 403, 404].includes(err.status)) current.value = null; error.value = err.message } }
+  } catch (err) {
+    if (version === generation) {
+      if ([401, 403, 404].includes(err.status)) { current.value = null; transfer.value = null }
+      error.value = err.message
+    }
+  }
   finally { if (version === generation) loading.value = false }
 }
-watch(() => props.appId, () => { pending = null; uncertain.value = false; conflict.value = false; error.value = ''; notice.value = ''; section.value = 'sharing'; load() }, { immediate: true })
-function revalidate() { if (props.appId && !busy.value && !uncertain.value) void load(true) }
+watch([() => props.appId, () => props.initialSection], () => {
+  pending = null; uncertain.value = false; conflict.value = false; error.value = ''; notice.value = ''
+  transfer.value = null; transferError.value = ''
+  if (!transferDecision.uncertain && !transferDecision.busy) transferDecision.error = ''
+  section.value = props.initialSection === 'transfer' ? 'transfer' : 'sharing'
+  load()
+}, { immediate: true })
+const decisionBusy = computed(() => transferDecision.inDialog && transferDecision.busy)
+const decisionUncertain = computed(() => transferDecision.inDialog && transferDecision.uncertain)
+function revalidate() { if (props.appId && !busy.value && !uncertain.value && !decisionBusy.value && !decisionUncertain.value) void load(true) }
 function beforeClose(done) {
-  if (uncertain.value) { ElMessage.warning('原请求结果尚未确认，请先重试同一请求，确认后再关闭。'); return }
+  if (uncertain.value || decisionUncertain.value) { ElMessage.warning('原请求结果尚未确认，请先重试同一请求，确认后再关闭。'); return }
   done()
 }
 function requestClose() {
-  if (uncertain.value) { ElMessage.warning('原请求结果尚未确认，请先重试同一请求，确认后再关闭。'); return }
+  if (uncertain.value || decisionUncertain.value) { ElMessage.warning('原请求结果尚未确认，请先重试同一请求，确认后再关闭。'); return }
   emit('close')
 }
-onMounted(() => window.addEventListener('focus', revalidate))
-onUnmounted(() => { generation++; window.removeEventListener('focus', revalidate) })
+function handleDialogEscape(event) {
+  if (event.key !== 'Escape' || !props.appId) return
+  if (document.querySelector('.el-message-box')) return
+  if (busy.value || uncertain.value || decisionBusy.value || decisionUncertain.value) return
+  const dialogEl = dialogContent.value?.closest('.el-dialog')
+  if (!dialogEl) return
+  const active = document.activeElement
+  if (!(active instanceof Element) || !dialogEl.contains(active)) return
+  if (!active.closest('.el-select')) return
+  if (dialogEl.querySelector('.el-select [aria-expanded="true"]')) return
+  if (active instanceof HTMLInputElement && active.value.length > 0) return
+  event.preventDefault()
+  event.stopPropagation()
+  requestClose()
+}
+onMounted(() => {
+  window.addEventListener('focus', revalidate)
+  window.addEventListener('keydown', handleDialogEscape, true)
+})
+onUnmounted(() => {
+  generation++
+  window.removeEventListener('focus', revalidate)
+  window.removeEventListener('keydown', handleDialogEscape, true)
+})
 async function save() {
-  if (busy.value || loading.value || conflict.value || !current.value || !valid.value || !changed.value && !uncertain.value) return
+  if (busy.value || decisionBusy.value || decisionUncertain.value || loading.value || conflict.value || !current.value || !valid.value || !changed.value && !uncertain.value) return
   const version = generation, id = props.appId
   if (!pending) {
     const requestId = uuid()
@@ -96,11 +142,68 @@ async function save() {
     }
   } finally { busy.value = false }
 }
+async function decideTransfer(row, action) {
+  if (!row || busy.value || uncertain.value || transferDecision.busy || confirmingDecision) return
+  if ((action === 'cancel' ? row.owner_id : row.receiver_id) !== identity.user?.id) return
+  if (pendingDecision && (pendingDecision.row.id !== row.id || pendingDecision.action !== action)) return
+  const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  Object.assign(transferDecision, { row, action, inDialog: Boolean(props.appId), error: '' })
+  try {
+    if (!pendingDecision) {
+      if (action !== 'decline') {
+        const accepting = action === 'accept'
+        const impact = accepting
+          ? '接受后保留当前版本与分享范围。原负责人不自动保留维护权。接受后不能单方面撤销，需要现负责人重新发起交接。'
+          : '取消后负责人和现有版本、分享范围保持不变。需要交接时可由负责人重新发起。'
+        confirmingDecision = true
+        try {
+          await ElMessageBox.confirm(`应用：${row.name}。 ${row.owner_name} → ${row.receiver_name}。 ${impact}`, accepting ? '接受负责人职责' : '取消负责人交接', {
+            confirmButtonText: accepting ? '确认接受职责' : '确认取消交接', cancelButtonText: '返回', type: 'warning',
+          })
+        } catch {
+          transferDecision.row = null
+          await nextTick()
+          if (returnFocus?.isConnected) returnFocus.focus()
+          else {
+            const dialogTarget = dialogContent.value?.closest('.el-dialog')
+            if (dialogTarget instanceof HTMLElement) { dialogTarget.setAttribute('tabindex', '-1'); dialogTarget.focus() }
+          }
+          return
+        } finally {
+          confirmingDecision = false
+        }
+      }
+      const requestId = uuid()
+      if (!requestId) { transferDecision.error = '当前浏览器无法生成安全请求标识，请更换现代浏览器或通过 HTTPS 访问。'; return }
+      pendingDecision = { row, action, body: { action, requestId, confirmed: true } }
+    }
+    transferDecision.busy = true
+    await apiRequest(`/api/access/transfers/${encodeURIComponent(row.id)}`, { method: 'POST', body: pendingDecision.body })
+    pendingDecision = null
+    transferDecision.uncertain = false
+    transferDecision.row = null
+    const message = { accept: '已接受负责人职责。', decline: '已拒绝本次交接。', cancel: '交接请求已取消。' }[action]
+    if (props.appId) { notice.value = message; await load() }
+    else ElMessage.success(message)
+    emit('saved')
+  } catch (err) {
+    transferDecision.uncertain = !err.status || err.status >= 500
+    transferDecision.error = transferDecision.uncertain ? '交接结果尚未确认，请核对并重试原操作。' : err.message
+    if (!transferDecision.uncertain) {
+      pendingDecision = null
+      if ([401, 403, 404, 409].includes(err.status)) {
+        if (props.appId) await load(true)
+        emit('saved')
+      }
+    }
+  } finally { transferDecision.busy = false }
+}
+defineExpose({ decideTransfer, transferDecision })
 </script>
 
 <template>
-  <el-dialog :model-value="Boolean(appId)" title="应用归属与权限" width="min(680px, 92vw)" class="application-access-dialog" append-to-body :close-on-click-modal="false" :show-close="!busy && !uncertain" :close-on-press-escape="!busy && !uncertain" :before-close="beforeClose" @close="requestClose">
-    <div v-loading="loading" class="access-form">
+  <el-dialog :model-value="Boolean(appId)" title="应用归属与权限" width="min(680px, 92vw)" class="application-access-dialog" append-to-body :close-on-click-modal="false" :show-close="!busy && !uncertain && !decisionBusy && !decisionUncertain" :close-on-press-escape="!busy && !uncertain && !decisionBusy && !decisionUncertain" :before-close="beforeClose" @close="requestClose">
+    <div ref="dialogContent" v-loading="loading" class="access-form">
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
       <p v-if="notice" role="status">{{ notice }}</p>
       <el-alert v-if="uncertain" title="原请求结果尚未确认。请重试同一请求，确认后再关闭此弹窗。" type="warning" :closable="false" show-icon />
@@ -108,8 +211,24 @@ async function save() {
         <p>负责人：{{ label(current.people.find(item => item.id === current.owner_id) || { name: '已核验用户' }) }}</p>
         <p v-if="!current.canShare">当前范围：{{ scopes[current.scope] }}。你可维护此应用，归属、分享及委派由负责人调整。</p>
         <template v-else>
-          <el-radio-group v-model="section" :disabled="busy || uncertain" aria-label="权限配置项目"><el-radio-button value="sharing">分享范围</el-radio-button><el-radio-button value="maintainers">维护授权</el-radio-button><el-radio-button value="transfer">负责人交接</el-radio-button></el-radio-group>
-          <el-form label-position="top" :disabled="busy || uncertain" @submit.prevent="save">
+          <el-radio-group v-model="section" :disabled="busy || uncertain || decisionBusy || decisionUncertain" aria-label="权限配置项目"><el-radio-button value="sharing">分享范围</el-radio-button><el-radio-button value="maintainers">维护授权</el-radio-button><el-radio-button value="transfer">负责人交接</el-radio-button></el-radio-group>
+        </template>
+        <template v-if="section === 'transfer'">
+          <el-alert v-if="transferError" :title="transferError" type="warning" :closable="false" />
+          <div v-if="transfer" class="access-impact pending-transfer">
+            <p><strong>待确认交接</strong> {{ transfer.owner_name }} → {{ transfer.receiver_name }}</p>
+            <div>
+              <el-button v-if="transfer.owner_id === identity.user?.id" size="small" :disabled="busy || uncertain || decisionBusy || decisionUncertain" @click="decideTransfer(transfer, 'cancel')">取消交接</el-button>
+              <template v-if="transfer.receiver_id === identity.user?.id">
+                <el-button type="primary" size="small" :disabled="decisionBusy || decisionUncertain" @click="decideTransfer(transfer, 'accept')">接受负责人职责</el-button>
+                <el-button size="small" :disabled="decisionBusy || decisionUncertain" @click="decideTransfer(transfer, 'decline')">拒绝</el-button>
+              </template>
+            </div>
+            <p v-if="current.canShare">重新发起交接会替换当前请求。</p>
+          </div>
+        </template>
+        <template v-if="current.canShare">
+          <el-form label-position="top" :disabled="busy || uncertain || decisionBusy || decisionUncertain" @submit.prevent="save">
             <template v-if="section === 'sharing'">
               <el-form-item label="谁可以浏览"><el-select v-model="scope" aria-label="分享范围"><el-option v-for="(name,key) in scopes" :key="key" :value="key" :label="name" /></el-select></el-form-item>
               <el-form-item v-if="scope === 'members'" label="指定成员"><el-select v-model="members" multiple filterable aria-label="指定成员"><el-option v-for="person in choices.users" :key="person.id" :value="person.id" :label="label(person)" /></el-select></el-form-item>
@@ -121,11 +240,18 @@ async function save() {
           <p class="access-impact" role="status">{{ effect }}</p>
         </template>
       </template>
+      <el-alert v-if="transferDecision.inDialog && transferDecision.error" :title="transferDecision.error" type="error" :closable="false" show-icon />
     </div>
-    <template #footer><el-button :disabled="busy || uncertain" @click="requestClose">关闭</el-button><el-button v-if="conflict" :disabled="busy || loading" @click="load(true, true)">刷新配置并保留填写</el-button><el-button v-if="current?.canShare" type="primary" :loading="busy" :disabled="loading || conflict || (!uncertain && (!changed || !valid))" @click="save">{{ uncertain ? '核对并重试原操作' : section === 'transfer' ? '确认发起交接' : section === 'maintainers' ? '确认更改维护授权' : '确认更改分享范围' }}</el-button></template>
+    <template #footer>
+      <el-button :disabled="busy || uncertain || decisionBusy || decisionUncertain" @click="requestClose">关闭</el-button>
+      <el-button v-if="conflict" :disabled="busy || loading" @click="load(true, true)">刷新配置并保留填写</el-button>
+      <el-button v-if="decisionUncertain" type="primary" :loading="decisionBusy" @click="decideTransfer(transferDecision.row, transferDecision.action)">核对并重试原操作</el-button>
+      <el-button v-else-if="current?.canShare" type="primary" :loading="busy" :disabled="loading || conflict || decisionBusy || (!uncertain && (!changed || !valid))" @click="save">{{ uncertain ? '核对并重试原操作' : section === 'transfer' ? '确认发起交接' : section === 'maintainers' ? '确认更改维护授权' : '确认更改分享范围' }}</el-button>
+    </template>
   </el-dialog>
 </template>
 
 <style scoped>
 .access-form { display: grid; gap: 16px; min-height: 140px; color: var(--plaza-ink); }.access-form p { margin: 0; line-height: 1.7; }.access-form :deep(.el-select) { width: 100%; }.access-form :deep(.el-form) { margin-top: 8px; }.access-impact { padding: 14px 16px; border-radius: var(--plaza-control-radius,9px); background: var(--plaza-canvas); color: var(--plaza-muted); }
+.pending-transfer { display: grid; gap: 8px; }
 </style>

@@ -1,15 +1,16 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { isDeepStrictEqual } from 'node:util';
-import { DomainError } from "./errors.js";
+import { DomainError, operationCancelled, publicationEditInProgress } from "./errors.js";
 import { gitlabConcurrency } from "./gitlab-concurrency.js";
 import type { DomainDiagnostic } from "./errors.js";
-import type { Database } from "./database.js";
+import type { Database, Queryable } from "./database.js";
 import type { AppView, PlazaService, PublicationView, SubmitInput, SubmitResult } from "./service.js";
 import { compareProjectVersions, decodeUtf8, manifestJson, normalizeProjectVersion, validateRepoPath, type StoredAppManifest } from "./manifest.js";
 import { validateTagReuse } from './tags.js';
 import { parseTree, type ParseError } from "jsonc-parser";
 import { hasConflictingInstallSource, isDependencyManifestPath, isInstallRelevantPath, validateDistributionBytes, validateDistributionPath } from './distribution.js';
 import { appendBusinessFact } from './analytics-journal.js';
+import { appAccessPredicate } from './app-access.js';
 import type { Config } from '../config.js';
 
 const MAX_FILES = 1_000;
@@ -49,6 +50,7 @@ interface OperationRecord {
   branch: string;
   commit_sha: string | null;
   publication_id: string | null;
+  cancelled_at: Date | string | null;
   tag: string;
   operation_kind: "full_source" | "metadata_patch";
   status: "prepared" | "project_ready" | "commit_ready" | "tag_ready" | "release_ready" | "submitted";
@@ -117,6 +119,7 @@ interface ValidatedBundle {
 
 interface ManagedPublisherConfig {
   db: Database;
+  audience: string;
   gitlabUrl: string;
   gitlabToken: string;
   groupId: string;
@@ -178,6 +181,8 @@ export interface ManagedPublisher {
     version?: string;
   }>;
   findByAppId(appId: string): Promise<{ managedAppId: string; projectId: string; appKey: string } | undefined>;
+  isUploadActive(id: string): boolean;
+  cancelUpload(id: string, options: { viewerId?: string; audience: string; identityMode?: boolean }): Promise<{ cancelled: true }>;
   editorContext(appId: string, viewerId?: string): Promise<ManagedEditorContext>;
   editMetadata(
     appId: string,
@@ -187,7 +192,7 @@ export interface ManagedPublisher {
   ): Promise<SubmitResult & { operationId: string; managedAppId: string; sourceUploaded: true }>;
   publicationEditorContext(
     publicationId: string,
-    options: { management: boolean; ticket?: string; viewerId?: string },
+    options: { management: boolean; ticket?: string; viewerId?: string; summaryOnly?: boolean },
   ): Promise<ManagedPublicationEditorContext>;
   editPublicationMetadata(
     publicationId: string,
@@ -195,6 +200,38 @@ export interface ManagedPublisher {
     idempotencyKey: string,
     options: { management: boolean; ticket?: string; viewerId?: string },
   ): Promise<ManagedPublicationEditResult>;
+}
+
+// These predicates also apply to the list of unfinished management uploads.
+export const uploadRecentSql = "(COALESCE(operation.active_lease_until > now(), false) OR operation.updated_at > now() - interval '2 minutes')";
+export const uploadHasPublicationSql = `operation.publication_id IS NOT NULL OR EXISTS (
+  SELECT 1 FROM publications WHERE managed_operation_id=operation.id
+)`;
+export function uploadScopeSql(instance: string, audience: string): string {
+  const appMatch = `a.instance_id=${instance}
+    AND a.project_id=COALESCE(operation.project_id, binding.project_id) AND a.app_key=binding.app_key`;
+  const sameKey = `(a2.id=binding.public_app_id OR (a2.project_id=COALESCE(operation.project_id, binding.project_id) AND a2.app_key=binding.app_key))`;
+  return `((binding.source_instance=${instance} AND operation.audience=${audience})
+    OR ((binding.source_instance IS NULL OR binding.source_instance=${instance})
+      AND (operation.audience IS NULL OR operation.audience=${audience})
+      AND EXISTS (SELECT 1 FROM catalog_apps a JOIN published_snapshots s ON s.id=a.current_snapshot_id
+        WHERE ${appMatch} AND s.audience=${audience})
+      AND NOT EXISTS (SELECT 1 FROM catalog_apps a2 LEFT JOIN published_snapshots s2 ON s2.id=a2.current_snapshot_id
+        WHERE ${sameKey} AND (
+          (binding.source_instance IS NULL AND a2.instance_id<>${instance})
+          OR (operation.audience IS NULL AND a2.instance_id=${instance} AND s2.audience IS DISTINCT FROM ${audience})
+        ))))`;
+}
+export function uploadVisibilitySql(instance: string, audience: string, actor?: string): string {
+  const appMatch = `a.instance_id=${instance}
+    AND a.project_id=COALESCE(operation.project_id, binding.project_id) AND a.app_key=binding.app_key`;
+  const access = actor
+    ? `EXISTS (SELECT 1 FROM catalog_apps a JOIN published_snapshots s ON s.id=a.current_snapshot_id
+      WHERE ${appMatch} AND s.audience=${audience} AND ${appAccessPredicate(actor, true)})`
+    : `NOT EXISTS (SELECT 1 FROM catalog_apps a LEFT JOIN published_snapshots s ON s.id=a.current_snapshot_id
+      WHERE ${appMatch} AND (s.audience IS DISTINCT FROM ${audience}
+        OR EXISTS (SELECT 1 FROM plaza_app_access ap WHERE ap.app_id=a.id)))`;
+  return `${uploadScopeSql(instance, audience)} AND ${access}`;
 }
 
 class GitLabApiError extends Error {
@@ -229,6 +266,39 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
   const api = new GitLabWriter(config.gitlabUrl, config.gitlabToken);
   const instanceId = gitlabInstanceId(config.gitlabUrl);
   const locks = new Map<string, Promise<void>>();
+  const activeOperationIds = new Map<string, object>();
+
+  async function touchUploadLease(operationId: string, leaseUntil?: string): Promise<string> {
+    const result = await config.db.query<{ lease: string }>(
+      `UPDATE managed_publish_operations SET active_lease_until=clock_timestamp() + interval '3 minutes', updated_at=now()
+       WHERE id=$1 AND cancelled_at IS NULL
+         AND (CASE WHEN $2::timestamptz IS NULL THEN active_lease_until IS NULL OR active_lease_until <= clock_timestamp()
+           ELSE active_lease_until=$2 AND active_lease_until > clock_timestamp() END)
+       RETURNING active_lease_until::text AS lease`, [operationId, leaseUntil ?? null],
+    );
+    if (result.rows[0]) return result.rows[0].lease;
+    if (!leaseUntil && (await config.db.query('SELECT id FROM managed_publish_operations WHERE id=$1 AND cancelled_at IS NULL', [operationId])).rows.length) {
+      throw new DomainError(409, 'UPLOAD_IN_PROGRESS', '上传或源码准备仍在执行中，请等待当前操作完成后重试。');
+    }
+    throw operationCancelled();
+  }
+
+  async function withActiveOperation<T>(id: string, work: (advance: () => Promise<string>) => Promise<T>): Promise<T> {
+    let lease = await touchUploadLease(id);
+    const run = {};
+    activeOperationIds.set(id, run);
+    try {
+      return await work(async () => {
+        lease = await touchUploadLease(id, lease);
+        return lease;
+      });
+    } finally {
+      if (activeOperationIds.get(id) === run) activeOperationIds.delete(id);
+      // A stalled request must not clear a successor's lease.
+      await config.db.query('UPDATE managed_publish_operations SET active_lease_until=NULL WHERE id=$1 AND active_lease_until=$2::timestamptz',
+        [id, lease]).catch(() => undefined);
+    }
+  }
 
   async function withKeyLock<T>(key: string, work: () => Promise<T>): Promise<T> {
     const previous = locks.get(key) ?? Promise.resolve();
@@ -278,15 +348,18 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
   async function loadOwnedBinding(input: ManagedSubmitInput, keyHash: string, tags: string[]): Promise<{ binding: BindingRecord; isNew: boolean }> {
     if (input.managedAppId !== undefined) {
       if (!isUuid(input.managedAppId)) throw ownerError();
-      const result = await config.db.query<BindingRecord>("SELECT * FROM managed_app_bindings WHERE id = $1", [input.managedAppId]);
+      const result = await config.db.query<BindingRecord>(
+        'SELECT * FROM managed_app_bindings WHERE id=$1 AND (source_instance IS NULL OR source_instance=$2)',
+        [input.managedAppId, instanceId],
+      );
       const binding = result.rows[0];
       if (!binding?.publish_key_digest || !constantEqual(binding.publish_key_digest, keyHash) || binding.app_key !== input.appKey) throw ownerError();
       return { binding, isNew: false };
     }
 
     const found = (await config.db.query<BindingRecord>(
-      "SELECT * FROM managed_app_bindings WHERE publish_key_digest = $1",
-      [keyHash],
+      'SELECT * FROM managed_app_bindings WHERE publish_key_digest=$1 AND (source_instance IS NULL OR source_instance=$2)',
+      [keyHash, instanceId],
     )).rows[0];
     if (found) {
       if (!found.publish_key_digest || found.app_key !== input.appKey) throw ownerError();
@@ -299,39 +372,45 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
     const id = randomUUID();
     const now = new Date();
     const inserted = await config.db.query<BindingRecord>(
-      `INSERT INTO managed_app_bindings (id, app_key, publish_key_digest, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $4) ON CONFLICT (publish_key_digest) DO NOTHING RETURNING *`,
-      [id, input.appKey, keyHash, now],
+      `INSERT INTO managed_app_bindings (id, app_key, publish_key_digest, created_at, updated_at, source_instance)
+       VALUES ($1, $2, $3, $4, $4, $5) ON CONFLICT (publish_key_digest) DO NOTHING RETURNING *`,
+      [id, input.appKey, keyHash, now, instanceId],
     );
     if (inserted.rows[0]) return { binding: inserted.rows[0], isNew: true };
     const raced = (await config.db.query<BindingRecord>(
-      "SELECT * FROM managed_app_bindings WHERE publish_key_digest = $1",
-      [keyHash],
+      'SELECT * FROM managed_app_bindings WHERE publish_key_digest=$1 AND (source_instance IS NULL OR source_instance=$2)',
+      [keyHash, instanceId],
     )).rows[0];
     if (!raced?.publish_key_digest || raced.app_key !== input.appKey) throw ownerError();
     return { binding: raced, isNew: false };
   }
 
   async function findOperation(bindingId: string, digest: string): Promise<OperationRecord | undefined> {
-    return (await config.db.query<OperationRecord>(
-      "SELECT * FROM managed_publish_operations WHERE binding_id = $1 AND idempotency_digest = $2",
-      [bindingId, digest],
+    const operation = (await config.db.query<OperationRecord>(
+      'SELECT * FROM managed_publish_operations WHERE binding_id=$1 AND idempotency_digest=$2 AND (audience IS NULL OR audience=$3)',
+      [bindingId, digest, config.audience],
     )).rows[0];
+    if (operation?.cancelled_at) throw operationCancelled();
+    return operation;
   }
 
   async function updateOperation(operation: OperationRecord, fields: Partial<Pick<OperationRecord, "project_id" | "base_commit_sha" | "commit_sha" | "publication_id" | "status">>): Promise<OperationRecord> {
     const entries = Object.entries(fields).filter(([, value]) => value !== undefined);
     if (!entries.length) return operation;
     const assignments = entries.map(([column], index) => `${column} = $${index + 2}`).join(", ");
-    const params = [operation.id, ...entries.map(([, value]) => value), new Date()];
+    const params = [operation.id, ...entries.map(([, value]) => value)];
+    const sql = `UPDATE managed_publish_operations SET ${assignments}, updated_at=now()
+      WHERE id=$1 AND cancelled_at IS NULL RETURNING *`;
     if (!config.analytics || !fields.status) {
-      const result = await config.db.query<OperationRecord>(`UPDATE managed_publish_operations SET ${assignments}, updated_at = $${params.length} WHERE id = $1 RETURNING *`, params);
-      return result.rows[0] ?? operation;
+      const result = await config.db.query<OperationRecord>(sql, params);
+      if (!result.rows[0]) throw operationCancelled();
+      return result.rows[0];
     }
     return config.db.transaction(async tx => {
       const previous = (await tx.query<OperationRecord>('SELECT * FROM managed_publish_operations WHERE id=$1 FOR UPDATE', [operation.id])).rows[0];
-      const result = await tx.query<OperationRecord>(`UPDATE managed_publish_operations SET ${assignments}, updated_at = $${params.length} WHERE id = $1 RETURNING *`, params);
-      const current = result.rows[0] ?? operation;
+      const result = await tx.query<OperationRecord>(sql, params);
+      const current = result.rows[0];
+      if (!current) throw operationCancelled();
       if (previous && previous.status !== current.status) await appendBusinessFact(tx, 'managed_publish_operations', operation.id, config.analytics, 'managed_publish_stage_changed', {
         publishOperationId: operation.id, fromStage: previous.status, toStage: current.status,
       });
@@ -341,8 +420,9 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
 
   async function updateBindingProject(binding: BindingRecord, projectId: string): Promise<BindingRecord> {
     const result = await config.db.query<BindingRecord>(
-      "UPDATE managed_app_bindings SET project_id = COALESCE(project_id, $2), updated_at = $3 WHERE id = $1 RETURNING *",
-      [binding.id, projectId, new Date()],
+      `UPDATE managed_app_bindings SET project_id=COALESCE(project_id, $2), updated_at=$3, source_instance=$4
+       WHERE id=$1 AND (source_instance IS NULL OR source_instance=$4) RETURNING *`,
+      [binding.id, projectId, new Date(), instanceId],
     );
     const updated = result.rows[0];
     if (!updated || updated.project_id !== projectId) throw stateConflict();
@@ -354,8 +434,9 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
     // have different ids; catalog_apps is the authority after confirmation.
     if (!appId || binding.public_app_id) return binding;
     const result = await config.db.query<BindingRecord>(
-      "UPDATE managed_app_bindings SET public_app_id = COALESCE(public_app_id, $2), updated_at = $3 WHERE id = $1 RETURNING *",
-      [binding.id, appId, new Date()],
+      `UPDATE managed_app_bindings SET public_app_id=COALESCE(public_app_id, $2), updated_at=$3, source_instance=$4
+       WHERE id=$1 AND (source_instance IS NULL OR source_instance=$4) RETURNING *`,
+      [binding.id, appId, new Date(), instanceId],
     );
     return result.rows[0] ?? binding;
   }
@@ -465,14 +546,15 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
     const tag = `v${normalizeProjectVersion(bundle.manifest.projectVersion)!}`;
     const branch = `plaza-upload-${id}`;
     const now = new Date();
-    const insertOperation = async (tx: Database | import('./database.js').Queryable) => {
+    const insertOperation = async (tx: Queryable) => {
     const inserted = await tx.query<OperationRecord>(
       `INSERT INTO managed_publish_operations (
          id, binding_id, idempotency_digest, request_digest, manifest_path,
-         expected_app_revision, base_commit_sha, branch, tag, operation_kind, status, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'prepared', $11, $11)
+         expected_app_revision, base_commit_sha, branch, tag, operation_kind, status, created_at, updated_at, audience
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'prepared', $11, $11, $12)
        ON CONFLICT (binding_id, idempotency_digest) DO NOTHING RETURNING *`,
-      [id, binding.id, idemDigest, bundle.requestDigest, bundle.manifestPath, input.expectedAppRevision ?? null, baseCommitSha, branch, tag, operationKind, now],
+      [id, binding.id, idemDigest, bundle.requestDigest, bundle.manifestPath, input.expectedAppRevision ?? null,
+        baseCommitSha, branch, tag, operationKind, now, config.audience],
     );
     if (inserted.rows[0]) {
       const registered = config.analytics && (binding.project_id || binding.public_app_id)
@@ -510,7 +592,7 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
     operationKind: OperationRecord["operation_kind"],
     isNewBinding = false,
     overrideBaseCommitSha?: string,
-    replacement?: { replacesPublicationId: string; replaceActorUserId?: string },
+    replacement?: { replacesPublicationId: string; replaceActorUserId?: string; editClaimId?: string },
   ): Promise<{ result: SubmitResult & { managedAppId: string; sourceUploaded: true }; operationId: string }> {
     const idemDigest = idempotencyDigest(binding.id, idempotencyKey);
     let operation = await findOperation(binding.id, idemDigest);
@@ -533,25 +615,50 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
       operation = created.operation;
       isNewOperation = created.isNew;
     }
+    return withActiveOperation(operation.id, async renewUploadLease => {
+      const current = await findOperation(binding.id, idemDigest);
+      if (!current) throw stateConflict();
+      const advance = async () => {
+        if (replacement?.editClaimId) {
+          const claim = await config.db.query(
+            `UPDATE plaza_publication_edit_claims SET expires_at=clock_timestamp() + interval '5 minutes'
+             WHERE claim_id=$1 AND expires_at > clock_timestamp() RETURNING claim_id`, [replacement.editClaimId],
+          );
+          if (!claim.rows.length) throw publicationEditInProgress();
+        }
+        return renewUploadLease();
+      };
+      return runSubmitAttempt(binding, current, bundle, isNewOperation, advance, replacement);
+    });
+  }
+
+  async function runSubmitAttempt(
+    binding: BindingRecord,
+    operation: OperationRecord,
+    bundle: ValidatedBundle,
+    isNewOperation: boolean,
+    advance: () => Promise<string>,
+    replacement?: { replacesPublicationId: string; replaceActorUserId?: string; editClaimId?: string },
+  ): Promise<{ result: SubmitResult & { managedAppId: string; sourceUploaded: true }; operationId: string }> {
     if (!config.analytics || operation.status === 'submitted') {
-      const result = await processOperation(binding, operation, bundle, replacement);
+      const result = await processOperation(binding, operation, bundle, advance, replacement);
       return { result, operationId: operation.id };
     }
     const attemptId = isNewOperation ? operation.id : randomUUID();
     const startedAt = isNewOperation ? new Date(operation.created_at).toISOString() : new Date().toISOString();
     if (!isNewOperation) {
-      try { await config.db.transaction(tx => appendBusinessFact(tx, 'managed_publish_operations', operation!.id, config.analytics, 'publication_retry_requested', {
+      try { await config.db.transaction(tx => appendBusinessFact(tx, 'managed_publish_operations', operation.id, config.analytics, 'publication_retry_requested', {
         publishOperationId: operation.id, publicationId: operation.publication_id, attemptId, attemptStartedAt: startedAt, retryKind: 'recover',
       })); } catch { console.error('统计重试起点未记录，原业务操作继续'); }
     }
     const finish = async (result: 'success' | 'failure' | 'unknown', code?: string) => {
-      try { await config.db.transaction(tx => appendBusinessFact(tx, 'managed_publish_operations', operation!.id, config.analytics, 'publish_attempt_finished', {
-        publishOperationId: operation!.id, attemptId, attemptStartedAt: startedAt, attemptKind: isNewOperation ? 'submit' : 'recover',
+      try { await config.db.transaction(tx => appendBusinessFact(tx, 'managed_publish_operations', operation.id, config.analytics, 'publish_attempt_finished', {
+        publishOperationId: operation.id, attemptId, attemptStartedAt: startedAt, attemptKind: isNewOperation ? 'submit' : 'recover',
         result, resultRevision: 1, durationMs: Math.max(0, Date.now() - new Date(startedAt).getTime()), safeErrorCode: code || null,
       })); } catch { console.error('统计结果暂未记录，原业务结果不受影响'); }
     };
     try {
-      const result = await processOperation(binding, operation, bundle, replacement);
+      const result = await processOperation(binding, operation, bundle, advance, replacement);
       await finish(result.status === 'failed' ? 'failure' : 'success');
       return { result, operationId: operation.id };
     } catch (error) {
@@ -574,7 +681,7 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
     }
   }
 
-  async function ensureProject(binding: BindingRecord): Promise<GitLabProject> {
+  async function ensureProject(binding: BindingRecord, advance: () => Promise<string>): Promise<GitLabProject> {
     if (binding.project_id) {
       const project = await api.getProject(binding.project_id);
       assertManagedProject(project, groupId);
@@ -584,6 +691,7 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
     let project = await api.findManagedProject(groupId, path);
     if (!project) {
       let createError: unknown;
+      await advance();
       try {
         project = await api.createProject({
           name: `${path} · AI 应用广场`,
@@ -619,7 +727,8 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
     bindingInput: BindingRecord,
     operationInput: OperationRecord,
     bundle: ValidatedBundle,
-    replacement?: { replacesPublicationId: string; replaceActorUserId?: string },
+    advance: () => Promise<string>,
+    replacement?: { replacesPublicationId: string; replaceActorUserId?: string; editClaimId?: string },
   ): Promise<SubmitResult & { managedAppId: string; sourceUploaded: true }> {
     let binding = bindingInput;
     let operation = operationInput;
@@ -633,10 +742,13 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
         )).rows[0]?.id
       : undefined);
     if (existingPublicationId && operation.commit_sha && operation.project_id) {
+      await advance();
       let result = await config.service.managedReceipt(existingPublicationId, inputFor(operation.commit_sha));
       if (result.status === 'checking') {
-        result = await config.service.resumeCheckingPublication(existingPublicationId, inputFor(operation.commit_sha));
+        await advance();
+        result = await config.service.resumeCheckingPublication(existingPublicationId, inputFor(operation.commit_sha), replacement?.editClaimId);
       }
+      await advance();
       const appId = result.preview?.id ?? result.appId;
       binding = await updateBindingApp(binding, appId);
       const targetPubId = result.originalPublicationId ?? result.id;
@@ -646,9 +758,10 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
       return { ...result, managedAppId: binding.id, sourceUploaded: true };
     }
     let project: GitLabProject;
-    try { project = await ensureProject(binding); }
+    try { project = await ensureProject(binding, advance); }
     catch (error) { if (error instanceof DomainError) throw error; throw gitlabUnavailable(); }
     const projectId = requireProjectId(project.id);
+    await advance();
     binding = await updateBindingProject(binding, projectId);
     if (operation.status === "prepared") operation = await updateOperation(operation, { project_id: projectId, status: "project_ready" });
     if (operation.project_id !== projectId) throw stateConflict();
@@ -656,7 +769,8 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
     const sourcePending = operation.status === "project_ready";
     let commitSha: string;
     if (sourcePending) {
-      commitSha = await ensureCommits(projectId, operation, bundle, project);
+      commitSha = await ensureCommits(projectId, operation, bundle, project, advance);
+      await advance();
       operation = await updateOperation(operation, { commit_sha: commitSha, status: "commit_ready" });
     } else {
       if (!operation.commit_sha) throw stateConflict();
@@ -670,13 +784,16 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
     }
     if (operation.status === "commit_ready" || operation.status === "tag_ready") {
       const [tag, release] = await Promise.all([api.getTag(projectId, operation.tag), api.getRelease(projectId, operation.tag)]);
+      await advance();
       await ensureTag(projectId, operation.tag, commitSha, tag);
       if (operation.status === "commit_ready") operation = await updateOperation(operation, { status: "tag_ready" });
+      await advance();
       await ensureRelease(projectId, operation.tag, commitSha, operation.id, operation.request_digest, release);
       operation = await updateOperation(operation, { status: "release_ready" });
     }
 
     let result: SubmitResult;
+    const uploadLeaseUntil = await advance();
     try {
       result = await config.service.submit({
         projectId,
@@ -688,19 +805,22 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
       }, config.gitlabToken, `managed:${operation.id}`, {
         mode: 'managed',
         operationId: operation.id,
-        ...(replacement ?? {}),
+        uploadLeaseUntil,
+        ...replacement,
       });
     } catch (error) {
       if (error instanceof DomainError) throw error;
       throw new DomainError(503, "PUBLICATION_FAILED", "源码已上传至 GitLab，但广场预览暂时不可用。请使用相同幂等键重试。");
     }
+    await advance();
     const appId = result.preview?.id ?? result.appId;
     binding = await updateBindingApp(binding, appId);
     operation = await updateOperation(operation, { status: "submitted", publication_id: result.originalPublicationId ?? result.id });
     return { ...result, managedAppId: binding.id, sourceUploaded: true };
   }
 
-  async function ensureCommits(projectId: string, operation: OperationRecord, bundle: ValidatedBundle, project: GitLabProject): Promise<string> {
+  async function ensureCommits(projectId: string, operation: OperationRecord, bundle: ValidatedBundle, project: GitLabProject,
+    advance: () => Promise<string>): Promise<string> {
     const branchHead = await api.getBranch(projectId, operation.branch);
     if (!branchHead && operation.commit_sha) {
       throw new DomainError(409, "MANAGED_SOURCE_CONFLICT", "已记录的托管上传分支无法读取，已停止重复创建源码。");
@@ -749,10 +869,17 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
       const saved = await config.db.query<OperationRecord>(
         `UPDATE managed_publish_operations
             SET base_commit_sha = COALESCE(base_commit_sha, $2), updated_at = $3
-          WHERE id = $1 AND commit_sha IS NULL RETURNING *`,
+          WHERE id = $1 AND commit_sha IS NULL AND cancelled_at IS NULL RETURNING *`,
         [operation.id, baseSha, new Date()],
       );
-      if (!saved.rows[0]?.base_commit_sha) throw stateConflict();
+      if (!saved.rows[0]?.base_commit_sha) {
+        const current = (await config.db.query<{ cancelled_at: Date | null }>(
+          'SELECT cancelled_at FROM managed_publish_operations WHERE id=$1',
+          [operation.id],
+        )).rows[0];
+        if (current?.cancelled_at) throw operationCancelled();
+        throw stateConflict();
+      }
       operation = saved.rows[0];
     }
     const baseEntries = operation.base_commit_sha
@@ -784,6 +911,7 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
       await api.assertTree(projectId, branchHead, expected);
       completed = marker.batch;
       verifiedHead = branchHead;
+      await advance();
       await updateOperation(operation, { commit_sha: branchHead });
     }
 
@@ -801,6 +929,7 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
       if (batch === 1 && operation.base_commit_sha) payload.start_sha = operation.base_commit_sha;
 
       let postError: unknown;
+      await advance();
       try {
         const created = await api.createCommit(projectId, payload);
         const createdMarker = parseCommitMarker(created.message ?? "");
@@ -815,6 +944,7 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
         }
         // A missing/invalid response is an uncertain result, not permission to POST again.
       } catch (error) {
+        if (error instanceof DomainError && error.code === 'OPERATION_CANCELLED') throw error;
         postError = error;
       }
       let recoveredHead: string | undefined;
@@ -831,6 +961,7 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
         await api.assertTree(projectId, recoveredHead, nextExpected);
         expected = nextExpected;
         verifiedHead = recoveredHead;
+        await advance();
         await updateOperation(operation, { commit_sha: recoveredHead });
         continue;
       }
@@ -929,16 +1060,17 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
          JOIN managed_publish_operations AS op
            ON (op.publication_id = p.id OR op.id = p.managed_operation_id)
          JOIN managed_app_bindings AS b ON b.id = op.binding_id
-        WHERE p.id = $1
+        WHERE p.id = $1 AND (b.source_instance IS NULL OR b.source_instance=$2)
+          AND (op.audience IS NULL OR op.audience=$3)
         ORDER BY op.created_at DESC
         LIMIT 1`,
-      [publicationId],
+      [publicationId, instanceId, config.audience],
     )).rows[0];
   }
 
   async function loadPublicationEditorContext(
     publicationId: string,
-    options: { management: boolean; ticket?: string; viewerId?: string },
+    options: { management: boolean; ticket?: string; viewerId?: string; summaryOnly?: boolean },
   ): Promise<{
     context: ManagedPublicationEditorContext;
     binding?: BindingRecord;
@@ -1035,7 +1167,7 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
         binding, sourceOperation: sourceRow, pubView, catalogAppId,
       };
     }
-    const operations = await config.db.query<{ tag: string }>(
+    const operations = options.summaryOnly ? undefined : await config.db.query<{ tag: string }>(
       "SELECT tag FROM managed_publish_operations WHERE binding_id = $1",
       [binding.id],
     );
@@ -1048,10 +1180,10 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
         app: pubView.preview,
         editable: true,
         expectedAppRevision: currentCatalogRevision,
-        suggestedVersion: suggestNextPatchVersion([
+        ...(operations ? { suggestedVersion: suggestNextPatchVersion([
           pubView.preview.version,
           ...operations.rows.map(({ tag }) => tag),
-        ]),
+        ]) } : {}),
       },
     };
   }
@@ -1138,6 +1270,13 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
         project_id: sourceRow.binding_project_id,
         public_app_id: null,
       };
+      const rejectConcurrentEdit = async (tx: Queryable) => {
+        const claim = await tx.query(
+          'SELECT 1 FROM plaza_publication_edit_claims WHERE publication_id=$1 AND expires_at > now() LIMIT 1', [publicationId],
+        );
+        if (claim.rows.length) throw publicationEditInProgress();
+      };
+      await rejectConcurrentEdit(config.db);
       return withKeyLock(sourceRow.publish_key_digest, async () => {
         const ensurePreWriteContext = async (expectedBaseSha?: string) => {
           const loaded = await loadPublicationEditorContext(publicationId, options);
@@ -1182,6 +1321,34 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
           return { mode: 'private' as const, publication, ticket: submitted.result.ticket, operationId: submitted.operationId, managedAppId };
         };
 
+        const withEditClaim = async <T>(save: (editClaimId: string) => Promise<T>): Promise<T> => {
+          const editClaimId = randomUUID();
+          await config.db.transaction(async tx => {
+            const current = (await tx.query(
+              'SELECT status, confirmed_at, superseded_by_publication_id, expires_at <= now() AS expired FROM publications WHERE id=$1 FOR UPDATE',
+              [publicationId],
+            )).rows[0];
+            if (!current || current.status !== 'preview_ready' || current.expired ||
+                current.confirmed_at || current.superseded_by_publication_id ||
+                (await tx.query(
+                  'SELECT 1 FROM plaza_publication_confirm_claims WHERE publication_id=$1 AND expires_at > now() LIMIT 1', [publicationId],
+                )).rows.length) {
+              throw new DomainError(409, 'PUBLICATION_STATE_CONFLICT', '当前预览已失效或已开始确认，请刷新后编辑最新预览。');
+            }
+            await rejectConcurrentEdit(tx);
+            await tx.query('DELETE FROM plaza_publication_edit_claims WHERE publication_id=$1 AND expires_at <= now()', [publicationId]);
+            await tx.query(
+              "INSERT INTO plaza_publication_edit_claims (claim_id, publication_id, expires_at) VALUES ($1, $2, now() + interval '5 minutes')",
+              [editClaimId, publicationId],
+            );
+          });
+          try {
+            return await save(editClaimId);
+          } finally {
+            await config.db.query('DELETE FROM plaza_publication_edit_claims WHERE claim_id=$1', [editClaimId]).catch(() => undefined);
+          }
+        };
+
         const replayOp = await findOperation(binding.id, idempotencyDigest(binding.id, idempotencyKey));
         if (replayOp) {
           if (!initialView.preview) throw stateConflict();
@@ -1190,20 +1357,22 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
               replayOp.base_commit_sha !== sourceRow.commit_sha) {
             throw idempotencyConflict();
           }
-          const existingOpPub = replayOp.publication_id
-            ? { id: replayOp.publication_id }
-            : (await config.db.query<{ id: string }>(
-                'SELECT id FROM publications WHERE managed_operation_id = $1 ORDER BY created_at DESC LIMIT 1',
-                [replayOp.id],
-              )).rows[0];
-          // Unfinished operations without any created candidate must still verify old preview mutability before GitLab writes.
-          if (replayOp.status !== "submitted" && !existingOpPub) {
-            await ensurePreWriteContext(replayOp.base_commit_sha ?? undefined);
-          }
-          const submitted = await submitWithBinding(
+          const existingOpPub = (await config.db.query<{ id: string; status: string }>(
+            'SELECT id, status FROM publications WHERE id=$1 OR managed_operation_id=$2 ORDER BY created_at DESC LIMIT 1',
+            [replayOp.publication_id, replayOp.id],
+          )).rows[0];
+          const save = (editClaimId?: string) => submitWithBinding(
             submitInput, bundle, binding, idempotencyKey, "metadata_patch", false, sourceRow.commit_sha!,
-            { replacesPublicationId: publicationId, replaceActorUserId: options.viewerId },
+            { replacesPublicationId: publicationId, replaceActorUserId: options.viewerId, editClaimId },
           );
+          const needsEditClaim = !existingOpPub ||
+            (existingOpPub.status === 'checking' && sourceRow.pub_superseded_by !== existingOpPub.id);
+          const submitted = needsEditClaim
+            ? await withEditClaim(async claim => {
+                await ensurePreWriteContext(replayOp.base_commit_sha ?? undefined);
+                return save(claim);
+              })
+            : await save();
           return deliverEditResult(submitted, binding.id);
         }
 
@@ -1214,10 +1383,10 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
             isDeepStrictEqual(previewApp.documents, input.documents)) {
           throw new DomainError(400, 'NO_METADATA_CHANGES', '应用资料没有变化，请修改内容后再保存；仅版本号变化不会创建预览。');
         }
-        const submitted = await submitWithBinding(
+        const submitted = await withEditClaim(editClaimId => submitWithBinding(
           submitInput, bundle, loaded.binding!, idempotencyKey, "metadata_patch", false, loaded.sourceOperation!.commit_sha!,
-          { replacesPublicationId: publicationId, replaceActorUserId: options.viewerId },
-        );
+          { replacesPublicationId: publicationId, replaceActorUserId: options.viewerId, editClaimId },
+        ));
         return deliverEditResult(submitted, loaded.binding!.id);
       });
     },
@@ -1227,53 +1396,80 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
       if (!isUuid(idempotencyKey)) throw new DomainError(400, "VALIDATION_FAILED", "Idempotency-Key 必须是原发布请求使用的 UUID。");
       const keyHash = keyDigest(publishKey);
       const binding = (await config.db.query<BindingRecord>(
-        "SELECT * FROM managed_app_bindings WHERE publish_key_digest = $1",
-        [keyHash],
+        'SELECT * FROM managed_app_bindings WHERE publish_key_digest=$1 AND (source_instance IS NULL OR source_instance=$2)',
+        [keyHash, instanceId],
       )).rows[0];
       if (!binding) throw managedOperationNotFound();
-      const operation = await findOperation(binding.id, idempotencyDigest(binding.id, idempotencyKey));
+      const digest = idempotencyDigest(binding.id, idempotencyKey);
+      const operation = await findOperation(binding.id, digest);
       if (!operation) throw managedOperationNotFound();
-      const sourceUploaded = operationHasUploadedSource(operation);
-
+      if (operation.cancelled_at) throw operationCancelled();
       const projectId = operation.project_id ?? binding.project_id;
-      if (!operation.commit_sha || !projectId) {
-        return {
-          status: "recovery_required",
-          nextAction: "retry_original",
-          managedAppId: binding.id,
-          recoveryRequired: true,
-          sourceUploaded,
-          operationStatus: operation.status,
-        };
-      }
-      const input: SubmitInput = {
-        projectId,
-        appKey: binding.app_key,
-        manifestPath: operation.manifest_path,
-        commitSha: operation.commit_sha,
-        tag: operation.tag,
-        ...(operation.expected_app_revision === null ? {} : { expectedAppRevision: operation.expected_app_revision }),
-      };
-      const publication = await config.service.lookupManagedReceipt(input, config.gitlabToken, `managed:${operation.id}`);
-      if (!publication) {
-        return {
-          status: "recovery_required",
-          nextAction: "retry_original",
-          managedAppId: binding.id,
-          recoveryRequired: true,
-          sourceUploaded,
-          operationStatus: operation.status,
-        };
-      }
-      return { ...publication, managedAppId: binding.id, sourceUploaded: true };
+      const publication = operation.commit_sha && projectId
+        ? await config.service.lookupManagedReceipt({
+            projectId,
+            appKey: binding.app_key,
+            manifestPath: operation.manifest_path,
+            commitSha: operation.commit_sha,
+            tag: operation.tag,
+            ...(operation.expected_app_revision === null ? {} : { expectedAppRevision: operation.expected_app_revision }),
+          }, config.gitlabToken, `managed:${operation.id}`)
+        : undefined;
+      if (publication) return { ...publication, managedAppId: binding.id, sourceUploaded: true as const };
+      const latest = await findOperation(binding.id, digest);
+      if (!latest) throw managedOperationNotFound();
+      return {
+        status: "recovery_required",
+        nextAction: "retry_original",
+        managedAppId: binding.id,
+        recoveryRequired: true,
+        sourceUploaded: operationHasUploadedSource(latest),
+        operationStatus: latest.status,
+      } as const;
+    },
+
+    isUploadActive(id) {
+      return activeOperationIds.has(id);
+    },
+
+    async cancelUpload(id, options) {
+      return config.db.transaction(async tx => {
+        const operation = (await tx.query<{ project_id: string | null; app_key: string }>(
+          `SELECT COALESCE(operation.project_id, binding.project_id) AS project_id, binding.app_key
+             FROM managed_publish_operations operation JOIN managed_app_bindings binding ON binding.id=operation.binding_id
+            WHERE operation.id=$1 AND ${uploadScopeSql('$2', '$3')} FOR UPDATE OF operation`,
+          [id, instanceId, options.audience],
+        )).rows[0];
+        if (!operation) throw managedOperationNotFound();
+        if (operation.project_id) {
+          await tx.query('SELECT a.id FROM catalog_apps a WHERE a.instance_id=$1 AND a.project_id=$2 AND a.app_key=$3 FOR UPDATE OF a',
+            [instanceId, operation.project_id, operation.app_key]);
+        }
+        // Re-read permissions and the reverse publication link after waiting for both locks.
+        const row = (await tx.query<{ cancelled_at: Date | null; has_publication: boolean; recent: boolean }>(
+          `SELECT operation.cancelled_at, (${uploadHasPublicationSql}) AS has_publication, ${uploadRecentSql} AS recent
+           FROM managed_publish_operations operation JOIN managed_app_bindings binding ON binding.id=operation.binding_id
+           WHERE operation.id=$1 AND ${uploadVisibilitySql('$2', '$3', options.identityMode ? '$4::uuid' : undefined)}`,
+          options.identityMode ? [id, instanceId, options.audience, options.viewerId ?? null] : [id, instanceId, options.audience],
+        )).rows[0];
+        if (!row) throw managedOperationNotFound();
+        if (row.cancelled_at) throw operationCancelled();
+        if (row.has_publication) throw new DomainError(409, 'UPLOAD_ALREADY_SUBMITTED', '该上传已生成待收录预览，请到对应待收录记录中处理。');
+        if (row.recent) {
+          throw new DomainError(409, 'UPLOAD_IN_PROGRESS', '上传或源码准备仍在执行中，暂不能取消。');
+        }
+        await tx.query(`UPDATE managed_publish_operations SET cancelled_at=now(), updated_at=now()
+          WHERE id=$1 AND publication_id IS NULL AND cancelled_at IS NULL`, [id]);
+        return { cancelled: true };
+      });
     },
 
     async current(managedAppId, publishKey) {
       validatePublishKey(publishKey);
       if (!isUuid(managedAppId)) throw ownerError();
       const binding = (await config.db.query<BindingRecord>(
-        "SELECT * FROM managed_app_bindings WHERE id = $1",
-        [managedAppId],
+        'SELECT * FROM managed_app_bindings WHERE id=$1 AND (source_instance IS NULL OR source_instance=$2)',
+        [managedAppId, instanceId],
       )).rows[0];
       if (!binding?.publish_key_digest || !constantEqual(binding.publish_key_digest, keyDigest(publishKey))) throw ownerError();
 
@@ -1305,8 +1501,10 @@ export function createManagedPublisher(config: ManagedPublisherConfig): ManagedP
            FROM managed_app_bindings AS binding
            JOIN catalog_apps AS app
              ON app.project_id = binding.project_id AND app.app_key = binding.app_key
-          WHERE app.id = $1 AND app.instance_id = $2`,
-        [appId, instanceId],
+           JOIN published_snapshots s ON s.id=app.current_snapshot_id
+          WHERE app.id=$1 AND app.instance_id=$2 AND s.audience=$3
+            AND (binding.source_instance IS NULL OR binding.source_instance=$2)`,
+        [appId, instanceId, config.audience],
       )).rows[0];
       if (!binding?.project_id) return undefined;
       return { managedAppId: binding.id, projectId: binding.project_id, appKey: binding.app_key };

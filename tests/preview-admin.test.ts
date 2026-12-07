@@ -95,9 +95,9 @@ test('all-author enumeration filters confirmed records, paginates, preserves sou
     const id = randomUUID();
     const preview = withPreview ? { ...publication.preview, ticket: 'must-not-forward-stored-ticket', digest: 'must-not-forward-digest', manifest: { ...publication.preview!.manifest, name: `私有-${owner}`, maintainers: [{ name: owner, nameEn: 'Fixture' }, 'Literal String Author'] } } : null;
     await h.db.query(`INSERT INTO publications (id, actor_id, idempotency_digest, request_hash, submission, status, candidate_app_id,
-      preview_jsonb, next_action, expires_at, created_at, updated_at, confirmed_at, error_code, error_message, token_ciphertext)
-      VALUES ($1, $2, $3, 'fixture', $4::jsonb, $5, $6, $7::jsonb, 'confirm', $8, now(), now(), $9, $10, $11, 'must-not-forward-encrypted-credential')`,
-    [id, `actor-${owner}`, randomUUID(), JSON.stringify({ appKey: `fixture-${id}` }), status, randomUUID(), JSON.stringify(preview), new Date(Date.now() + (expired ? -3600000 : 3600000)), confirmed ? new Date() : null, status === 'failed' ? 'SOURCE_UNAVAILABLE' : null, status === 'failed' ? '测试来源暂不可用' : null]);
+      preview_jsonb, next_action, expires_at, created_at, updated_at, confirmed_at, error_code, error_message, token_ciphertext, source_instance, audience)
+      VALUES ($1, $2, $3, 'fixture', $4::jsonb, $5, $6, $7::jsonb, 'confirm', $8, now(), now(), $9, $10, $11, 'must-not-forward-encrypted-credential', $12, $13)`,
+    [id, `actor-${owner}`, randomUUID(), JSON.stringify({ appKey: `fixture-${id}` }), status, randomUUID(), JSON.stringify(preview), new Date(Date.now() + (expired ? -3600000 : 3600000)), confirmed ? new Date() : null, status === 'failed' ? 'SOURCE_UNAVAILABLE' : null, status === 'failed' ? '测试来源暂不可用' : null, h.gitlab.url.replace(/\/+$/, ''), h.config.audience]);
     return id;
   }
   const other = await seed('preview_ready', '另一作者');

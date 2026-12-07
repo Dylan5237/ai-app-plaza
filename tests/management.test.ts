@@ -8,6 +8,7 @@ import { createApp } from '../server/app.js';
 import { loadConfig, type Config } from '../server/config.js';
 import { openDatabase } from '../server/domain/database.js';
 import { DEFAULT_TAG, SHA, SHA2, TOKEN, manifest, startGitLabFixture } from './helpers/gitlab-fixture.js';
+import { seedTagCatalog } from './helpers/tag-catalog.js';
 
 async function startManagementHarness(localManagement: boolean) {
   const probe = createServer();
@@ -149,23 +150,63 @@ test('local management reads safe publications and placeholders, and reuses auth
   assert.equal((await h.service.list()).total, 1);
 
   const bindingId = randomUUID(), linkedBindingId = randomUUID();
+  const sourceInstance = h.gitlab.url.replace(/\/+$/, '');
   const privateMarkers = ['PUBLISH_KEY_PRIVATE_MARKER', 'IDEMPOTENCY_PRIVATE_MARKER', 'REQUEST_DIGEST_PRIVATE_MARKER'];
-  await h.db.query(`INSERT INTO managed_app_bindings (id, app_key, publish_key_digest, created_at, updated_at)
-    VALUES ($1, 'placeholder-app', $2, now(), now()), ($3, 'linked-app', 'linked-binding-secret-marker', now(), now())`,
-  [bindingId, privateMarkers[0], linkedBindingId]);
+  await h.db.query(`INSERT INTO managed_app_bindings (id, app_key, source_instance, publish_key_digest, created_at, updated_at)
+    VALUES ($1, 'placeholder-app', $4, $2, now(), now()), ($3, 'linked-app', $4, 'linked-binding-secret-marker', now(), now())`,
+  [bindingId, privateMarkers[0], linkedBindingId, sourceInstance]);
   await h.db.query(`INSERT INTO managed_publish_operations (
-      id, binding_id, idempotency_digest, request_digest, manifest_path, branch, tag, status, created_at, updated_at, publication_id
-    ) VALUES ($1, $2, $3, $4, 'ai-app.json', 'private-branch-marker', 'v0.1.0', 'prepared', now(), now(), NULL),
-             ($5, $6, 'linked-idempotency-marker', 'linked-request-marker', 'ai-app.json', 'linked-branch', 'v0.2.0', 'submitted', now(), now(), $7)`,
-  [randomUUID(), bindingId, privateMarkers[1], privateMarkers[2], randomUUID(), linkedBindingId, first.id]);
+      id, binding_id, idempotency_digest, request_digest, manifest_path, branch, tag, status, created_at, updated_at, publication_id, audience
+    ) VALUES ($1, $2, $3, $4, 'ai-app.json', 'private-branch-marker', 'v0.1.0', 'prepared', now(), now(), NULL, $8),
+             ($5, $6, 'linked-idempotency-marker', 'linked-request-marker', 'ai-app.json', 'linked-branch', 'v0.2.0', 'submitted', now(), now(), $7, $8)`,
+  [randomUUID(), bindingId, privateMarkers[1], privateMarkers[2], randomUUID(), linkedBindingId, first.id, h.config.audience]);
   const uploads = await request('GET', '/api/management/uploads');
   assert.equal(uploads.statusCode, 200);
   assert.deepEqual(uploads.json().items.map((item: any) => ({ appKey: item.appKey, version: item.version, status: item.status })), [
     { appKey: 'placeholder-app', version: 'v0.1.0', status: 'prepared' },
   ]);
   for (const marker of [...privateMarkers, 'private-branch-marker', 'linked-binding-secret-marker']) assert.ok(!uploads.body.includes(marker));
+  const pendingUpload = await request('GET', '/api/management/pending?kind=upload&status=uploading');
+  assert.equal(pendingUpload.statusCode, 200, pendingUpload.body);
+  assert.equal(pendingUpload.json().items[0].capabilities.canCancel, false);
+  assert.equal((await request('POST', `/api/management/uploads/${pendingUpload.json().items[0].id}/cancel`)).json().error.code, 'MANAGED_PUBLISH_DISABLED');
 
   assert.ok(h.gitlab.state.requests.every((entry: any) => entry.method === 'GET' || entry.method === 'HEAD'));
+});
+
+test('management sorts globally by displayed update time or name and preserves public latest ordering', async t => {
+  const h = await startManagementHarness(true); t.after(() => h.close());
+  const seeds = await Promise.all([1, 2, 3].map(index => seedTagCatalog(h.db, h.config.audience, [], index)));
+  const fixtures = [
+    { name: 'alpha', updated: '2026-02-03T00:00:00Z', snapshot: '2026-03-02T00:00:00Z' },
+    { name: 'Beta', updated: '2026-02-01T00:00:00Z', snapshot: '2026-03-03T00:00:00Z' },
+    { name: 'Alpha', updated: '2026-02-03T00:00:00Z', snapshot: '2026-03-01T00:00:00Z' },
+  ];
+  for (const [index, seed] of seeds.entries()) {
+    const { name, updated, snapshot } = fixtures[index]!;
+    await h.db.query('UPDATE catalog_apps SET updated_at=$2 WHERE id=$1', [seed.appId, updated]);
+    await h.db.query("UPDATE published_snapshots SET manifest=jsonb_set(manifest, '{name}', to_jsonb($2::text)), created_at=$3 WHERE id=$1",
+      [seed.snapshotId, name, snapshot]);
+  }
+  const alphas = [seeds[0]!.appId, seeds[2]!.appId].sort();
+  const beta = seeds[1]!.appId;
+  const get = (url: string) => h.app.inject({ url, headers: headers(h) });
+  for (const [sort, ids] of Object.entries({
+    default: [...alphas, beta], updated_desc: [...alphas, beta], updated_asc: [beta, ...alphas],
+    name_asc: [...alphas, beta], name_desc: [beta, ...alphas],
+  })) {
+    const paged = await Promise.all([1, 2, 3].map(page => get(`/api/management/apps?pageSize=1&page=${page}${sort === 'default' ? '' : `&sort=${sort}`}`)));
+    assert.ok(paged.every(result => result.statusCode === 200), sort);
+    assert.deepEqual(paged.map(result => result.json().items[0].id), ids, sort);
+    assert.equal(paged[ids.indexOf(beta)]!.json().items[0].updatedAt, '2026-02-01T00:00:00.000Z');
+  }
+  assert.equal((await get('/api/management/apps?sort=updated')).statusCode, 400);
+  assert.equal((await get('/api/apps?sort=updated_desc')).statusCode, 400);
+  assert.equal((await get(`/api/management/apps?query=${encodeURIComponent(seeds[0]!.source.appKey)}`)).json().items[0]?.id, seeds[0]!.appId);
+  assert.equal((await get(`/api/management/apps?query=${encodeURIComponent(String(seeds[0]!.source.maintainers[0]?.name || ''))}`)).json().total, 3);
+  const publicLatest = await get('/api/apps?sort=updated');
+  assert.deepEqual(publicLatest.json().items.map((item: any) => item.id), [beta, seeds[0]!.appId, seeds[2]!.appId]);
+  assert.equal(publicLatest.json().items[0].updatedAt, '2026-03-03T00:00:00.000Z');
 });
 
 test('management publication and upload lists paginate with validated page sizes', async t => {
@@ -175,28 +216,29 @@ test('management publication and upload lists paginate with validated page sizes
   const publicationIds: string[] = [];
   const uploadIds: string[] = [];
 
+  const sourceInstance = h.gitlab.url.replace(/\/+$/, '');
   for (let index = 0; index < fixtureCount; index++) {
     const createdAt = new Date(Date.now() - index * 1000);
     const publicationId = randomUUID();
     publicationIds.push(publicationId);
     await h.db.query(`INSERT INTO publications (
       id, actor_id, idempotency_digest, request_hash, submission, status, candidate_app_id,
-      preview_jsonb, next_action, expires_at, created_at, updated_at
-    ) VALUES ($1, $2, $3, 'pagination-fixture', $4::jsonb, 'preview_ready', $5, $6::jsonb, 'confirm', $7, $8, $8)`, [
+      preview_jsonb, next_action, expires_at, created_at, updated_at, source_instance, audience
+    ) VALUES ($1, $2, $3, 'pagination-fixture', $4::jsonb, 'preview_ready', $5, $6::jsonb, 'confirm', $7, $8, $8, $9, $10)`, [
       publicationId, `pagination-actor-${index}`, randomUUID(), JSON.stringify({ appKey: `pagination-${index}` }), randomUUID(),
       JSON.stringify({ version: `1.0.${index}`, manifest: { name: `分页应用 ${index}`, maintainers: [] } }),
-      new Date(Date.now() + 60 * 60 * 1000), createdAt,
+      new Date(Date.now() + 60 * 60 * 1000), createdAt, sourceInstance, h.config.audience,
     ]);
 
     const bindingId = randomUUID();
     const operationId = randomUUID();
     uploadIds.push(operationId);
-    await h.db.query(`INSERT INTO managed_app_bindings (id, app_key, publish_key_digest, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, $4)`, [bindingId, `upload-${index}`, randomUUID(), createdAt]);
+    await h.db.query(`INSERT INTO managed_app_bindings (id, app_key, source_instance, publish_key_digest, created_at, updated_at)
+      VALUES ($1, $2, $5, $3, $4, $4)`, [bindingId, `upload-${index}`, randomUUID(), createdAt, sourceInstance]);
     await h.db.query(`INSERT INTO managed_publish_operations (
-      id, binding_id, idempotency_digest, request_digest, manifest_path, branch, tag, status, created_at, updated_at, publication_id
-    ) VALUES ($1, $2, $3, $4, 'ai-app.json', $5, $6, 'prepared', $7, $7, NULL)`, [
-      operationId, bindingId, randomUUID(), `upload-request-${index}`, `branch-${index}`, `v1.0.${index}`, createdAt,
+      id, binding_id, idempotency_digest, request_digest, manifest_path, branch, tag, status, created_at, updated_at, publication_id, audience
+    ) VALUES ($1, $2, $3, $4, 'ai-app.json', $5, $6, 'prepared', $7, $7, NULL, $8)`, [
+      operationId, bindingId, randomUUID(), `upload-request-${index}`, `branch-${index}`, `v1.0.${index}`, createdAt, h.config.audience,
     ]);
   }
 

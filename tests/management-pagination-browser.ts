@@ -37,10 +37,10 @@ await page.route('**/*', route => {
   return route.continue();
 });
 
-const views = ['apps', 'publications', 'uploads', 'trash'] as const;
+const views = ['apps', 'publications', 'trash'] as const;
 type View = typeof views[number];
 const titles: Record<View, string> = {
-  apps: '应用管理', publications: '待收录与更新', uploads: '上传占位', trash: '回收站',
+  apps: '应用管理', publications: '待收录与更新', trash: '回收站',
 };
 let releaseSlowRequest: (() => void) | undefined;
 
@@ -81,9 +81,9 @@ async function switchView(view: View) {
   await waitListReady();
 }
 
-async function apiDataset(view: View) {
+async function apiDataset(view: View, filters: Record<string, string> = {}) {
   const appsView = view === 'apps' || view === 'trash';
-  const path = appsView ? '/api/management/apps' : `/api/management/${view}`;
+  const path = appsView ? '/api/management/apps' : '/api/management/pending';
   const items: any[] = [];
   let total: number | undefined;
   let pageNo = 1;
@@ -96,6 +96,7 @@ async function apiDataset(view: View) {
       url.searchParams.set('status', view === 'trash' ? 'deleted' : 'all');
       pageSize = 100;
     }
+    for (const [key, value] of Object.entries(filters)) url.searchParams.set(key, value);
     const response = await page.request.get(url.toString());
     assert.equal(response.ok(), true, `API list request failed for ${view} page ${pageNo}`);
     const data = await response.json();
@@ -163,7 +164,7 @@ async function walkView(view: View, expected: Awaited<ReturnType<typeof apiDatas
   const flattened = forward.flat();
   assert.equal(flattened.length, expected.total, `${view} browser pages have the wrong combined row count`);
   assert.equal(new Set(flattened).size, expected.total, `${view} browser pages repeat a row`);
-  assert.deepEqual([...flattened].sort(), [...expected.keys].sort(), `${view} browser pages omit or add a row`);
+  assert.deepEqual(flattened, expected.keys, `${view} browser pages differ from the API's global order`);
 
   for (let index = forward.length - 2; index >= 0; index -= 1) {
     await previousPage(index + 1);
@@ -210,6 +211,7 @@ async function checkLastRowFallback(view: 'apps' | 'trash', action: 'delete' | '
 
 try {
   const seeded = await seedManagementPagination(fixture, 23);
+  await fixture.db.query("UPDATE catalog_apps SET updated_at=now()+interval '1 day' WHERE id=$1", [seeded.apps.at(-1)!.id]);
   const expected = Object.fromEntries(await Promise.all(views.map(async view => [view, await apiDataset(view)]))) as Record<View, Awaited<ReturnType<typeof apiDataset>>>;
   report.seeded = { apps: seeded.apps.length, trash: seeded.trash.length, publications: seeded.publications.length, uploads: seeded.uploads.length };
   report.viewTotals = Object.fromEntries(views.map(view => [view, expected[view].total]));
@@ -217,6 +219,7 @@ try {
   await page.getByTestId('management-table').waitFor();
   await waitListReady();
   for (const view of views) await walkView(view, expected[view]);
+  assert.equal(expected.apps.keys[0], seeded.apps.at(-1)!.appKey, 'actual catalog update time overrides names and snapshot time');
 
   await page.goto(`${fixture.origin}/admin`);
   await page.getByTestId('management-table').waitFor();
@@ -239,9 +242,22 @@ try {
     }
     await page.screenshot({ path: `${artifactDir}/${viewport.width}x${viewport.height}.png` });
   }
-  report.checks.push('all four views keep the pagination footer inside the viewport at 1280x720, 1440x900 and 390x844 without horizontal page overflow');
+  report.checks.push('all three views keep the pagination footer inside the viewport at 1280x720, 1440x900 and 390x844 without horizontal page overflow');
 
   await switchView('apps');
+  await nextPage();
+  await page.getByTestId('management-sort').click();
+  await page.getByRole('option', { name: '名称 Z–A', exact: true }).click();
+  await waitListReady();
+  assert.equal(await currentPage(), 1);
+  let expectedSorted = await apiDataset('apps', { sort: 'name_desc' });
+  assert.deepEqual(await visibleKeys(), expectedSorted.keys.slice(0, (await visibleKeys()).length));
+  await nextPage();
+  await page.getByTestId('management-sort').click();
+  await page.getByRole('option', { name: '最近更新', exact: true }).click();
+  await waitListReady();
+  assert.equal(await currentPage(), 1);
+  assert.equal((await visibleKeys())[0], seeded.apps.at(-1)!.appKey);
   await nextPage();
   await page.getByTestId('management-status').click();
   await page.getByRole('option', { name: '已上架', exact: true }).click();
@@ -258,7 +274,24 @@ try {
   await switchView('publications');
   assert.equal(await currentPage(), 1, 'Changing views should return to page one');
   assert.equal(await page.getByTestId('management-search-input').inputValue(), '', 'Changing views should clear the query');
-  report.checks.push('status filtering, query changes, and view changes reset page/query context as expected');
+  await nextPage();
+  await page.getByTestId('management-pending-kind').click();
+  await page.getByRole('option', { name: '上传占位', exact: true }).click();
+  await waitListReady();
+  assert.equal(await currentPage(), 1);
+  assert.equal(await currentTotal(), seeded.uploads.length + 1);
+  await nextPage();
+  await page.getByTestId('management-pending-sort').click();
+  await page.getByRole('option', { name: '最早更新', exact: true }).click();
+  await waitListReady();
+  assert.equal(await currentPage(), 1);
+  expectedSorted = await apiDataset('publications', { kind: 'upload', status: 'uploading', sort: 'updated_asc' });
+  assert.deepEqual(await visibleKeys(), expectedSorted.keys.slice(0, (await visibleKeys()).length));
+  await page.getByTestId('management-status').click();
+  await page.getByRole('option', { name: '等待确认', exact: true }).click();
+  await waitListReady();
+  assert.equal(await currentTotal(), 0);
+  report.checks.push('application sort, pending sort, kind and status filters apply over all records and reset pagination');
 
   await switchView('apps');
   await page.getByTestId('management-search-input').fill('fixture pagination app');

@@ -5,7 +5,7 @@ import { chromium } from 'playwright';
 import { startIdentityHarness } from './helpers/identity-fixture.js';
 import { SHA, DEFAULT_TAG, TOKEN } from './helpers/gitlab-fixture.js';
 
-const h = await startIdentityHarness('/plaza', { analytics: true });
+const h = await startIdentityHarness('/plaza', { analytics: true, superAdminAccount: 'fixture.admin' });
 const member = await h.login('fixture-member');
 await mkdir('artifacts', { recursive: true });
 const candidate = await h.service.submit({ projectId: 1, appKey: 'sample-1', manifestPath: 'ai-app.json', commitSha: SHA, tag: DEFAULT_TAG }, TOKEN, 'identity-preview-synthetic-app');
@@ -20,6 +20,95 @@ const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIG
 async function openAdminEntries(target: any) {
   const toggle = target.getByTestId('rail-admin-toggle');
   if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+}
+
+async function verifyGroupNavigation() {
+  const target = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  const toggle = target.getByTestId('rail-admin-toggle');
+  const groups = target.getByTestId('rail-groups');
+  const groupsHeading = target.getByRole('heading', { name: '成员与小组', exact: true });
+  async function assertGroupsActive() {
+    await groupsHeading.waitFor();
+    await groups.waitFor();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(await groups.getAttribute('aria-current'), 'page');
+  }
+  try {
+    await target.addInitScript(() => localStorage.setItem('fixture-sky-token', 'fixture-admin'));
+    for (const path of ['/', '/admin', '/?space=operations', '/?space=author-stats']) {
+      await target.goto(h.origin + '/plaza' + path);
+      await toggle.waitFor();
+      assert.equal(await target.locator('.plaza-rail').getByRole('link', { name: '应用交接', exact: true }).count(), 0);
+      if (path === '/') {
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+        assert.ok(await target.locator('.plaza-rail').evaluate(rail => rail.scrollHeight <= rail.clientHeight + 1));
+      }
+      if (path === '/?space=operations') {
+        await target.getByRole('heading', { name: '看见应用的发现与增长', exact: true }).waitFor();
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      }
+      await openAdminEntries(target);
+      await groups.click();
+      await assertGroupsActive();
+    }
+
+    await target.goto(h.origin + '/plaza/?space=groups');
+    await assertGroupsActive();
+    await toggle.click();
+    await groups.waitFor({ state: 'hidden' });
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await groups.getAttribute('aria-current'), 'page');
+    await toggle.click();
+    await assertGroupsActive();
+    await target.getByRole('button', { name: '返回应用广场', exact: true }).click();
+    await groupsHeading.waitFor({ state: 'hidden' });
+    assert.equal(await groups.getAttribute('aria-current'), null);
+    assert.equal(new URL(target.url()).searchParams.has('space'), false);
+
+    await groups.click();
+    await assertGroupsActive();
+    await target.getByTestId('tab-catalog').click();
+    await groupsHeading.waitFor({ state: 'hidden' });
+    assert.equal(await groups.getAttribute('aria-current'), null);
+    assert.equal(await target.getByTestId('tab-catalog').getAttribute('aria-current'), 'page');
+
+    await target.goto(h.origin + '/plaza/?space=transfers');
+    await target.getByRole('heading', { name: '应用交接', exact: true }).waitFor();
+    assert.equal(await target.getByRole('link', { name: '我的应用', exact: true }).getAttribute('aria-current'), 'page');
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  } finally {
+    await target.close();
+  }
+
+  const unauthorized = await browser.newPage();
+  try {
+    await unauthorized.addInitScript(() => localStorage.setItem('fixture-sky-token', 'fixture-member'));
+    await unauthorized.goto(h.origin + '/plaza/?space=groups');
+    await unauthorized.getByText('当前身份没有成员与小组管理权限。').waitFor();
+    assert.equal(await unauthorized.getByTestId('rail-groups').count(), 0);
+    await unauthorized.getByTestId('tab-catalog').click();
+    await unauthorized.getByText('当前身份没有成员与小组管理权限。').waitFor({ state: 'hidden' });
+  } finally {
+    await unauthorized.close();
+  }
+
+  const signedOut = await browser.newPage();
+  try {
+    await signedOut.goto(h.origin + '/plaza/?space=groups');
+    const login = signedOut.getByRole('button', { name: '使用天宫身份登录', exact: true });
+    await signedOut.getByText('请核验天宫身份后访问成员与小组。').waitFor();
+    await signedOut.evaluate(() => localStorage.setItem('fixture-sky-token', 'fixture-admin'));
+    await login.click();
+    const heading = signedOut.getByRole('heading', { name: '成员与小组', exact: true });
+    await heading.waitFor();
+    await signedOut.getByRole('button', { name: '返回应用广场', exact: true }).click();
+    await signedOut.getByRole('button', { name: '退出广场', exact: true }).click();
+    await login.click();
+    await signedOut.getByRole('button', { name: '退出广场', exact: true }).waitFor();
+    assert.equal(await heading.count(), 0);
+  } finally {
+    await signedOut.close();
+  }
 }
 const errors: string[] = [];
 const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
@@ -54,6 +143,7 @@ page.on('request', request => {
 });
 page.on('pageerror', error => errors.push(error.message));
 try {
+  await verifyGroupNavigation();
   await page.goto(`${h.origin}/plaza/fixture/portal`);
   const anonymousAnalytics = page.waitForRequest(request => new URL(request.url()).pathname.endsWith('/api/analytics/events'));
   await page.getByRole('button', { name: '以访客进入' }).click();
@@ -305,7 +395,7 @@ try {
   assert.deepEqual(errors, []);
   const usage = (await h.db.query("SELECT count(*) AS n FROM analytics_events WHERE event_name='app_entry_clicked'")).rows[0].n;
   assert.equal(usage, 1, 'only the deliberate Agent-entry click counts; favorite interactions add no usage');
-  await writeFile('artifacts/identity-browser.json', JSON.stringify({ status: 'PASS', checks: ['prefixed anonymous directory and analytics', 'Tiangong sign-in', 'guest favorite intent', 'persisted personal favorites', 'favorite detail return', 'account isolation', 'inline group impact and uncertain-result retry', 'logout suppression', 'explicit account switch', 'direct authorization denial', 'disabled identity removes private content', 'short landscape identity actions', 'mobile layout'], errors }, null, 2));
+  await writeFile('artifacts/identity-browser.json', JSON.stringify({ status: 'PASS', checks: ['administration rail group navigation and legacy transfer route', 'prefixed anonymous directory and analytics', 'Tiangong sign-in', 'guest favorite intent', 'persisted personal favorites', 'favorite detail return', 'account isolation', 'inline group impact and uncertain-result retry', 'logout suppression', 'explicit account switch', 'direct authorization denial', 'disabled identity removes private content', 'short landscape identity actions', 'mobile layout'], errors }, null, 2));
   console.log('PASS: Tiangong identity, personal favorites and local groups browser flow (synthetic portal).');
 } catch (error) {
   await page.screenshot({ path: 'artifacts/identity-failure.png', fullPage: true });

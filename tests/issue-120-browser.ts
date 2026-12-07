@@ -133,9 +133,12 @@ async function loginBrowser(page: Page, buttonName: string) {
 }
 
 async function selectOption(page: Page, comboboxName: string, optionName: string) {
-  await page.getByRole('combobox', { name: comboboxName, exact: true }).press('ArrowDown');
+  const combobox = page.getByRole('combobox', { name: comboboxName, exact: true });
+  await combobox.press('ArrowDown');
   await page.getByRole('option', { name: optionName, exact: true }).click();
-  await page.keyboard.press('Escape');
+  if (await combobox.getAttribute('aria-expanded') === 'true') {
+    await page.keyboard.press('Escape');
+  }
 }
 
 async function holdNextRequest(page: Page, url: string) {

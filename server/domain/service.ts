@@ -1,5 +1,6 @@
-import { appAccessPredicate, requireAppAction, initializePrivateApplication, accessRecord, type AppAccess, type ShareScope } from './app-access.js';
-import { rankSmartSearchCandidates, sanitizeModelQuestion, type SmartSearchAiConfig } from './smart-search-ai.js';
+import { appAccessPredicate, publicationScopeSql, requireAppAction, initializePrivateApplication, accessRecord, type AppAccess, type ShareScope } from './app-access.js';
+import { rankSmartSearchCandidates, sanitizeModelQuestion, type SmartSearchAiConfig, type SmartSearchAiRanking } from './smart-search-ai.js';
+import { buildSmartSearchRefinement, type SmartSearchEmptyGuidance } from './smart-search-refinement.js';
 import { effectiveSmartSearchPrompt } from './smart-search-prompt.js';
 import {
   createCipheriv,
@@ -14,7 +15,7 @@ import {
 import { isDeepStrictEqual } from "node:util";
 import { open as openFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { DomainError } from "./errors.js";
+import { DomainError, operationCancelled, publicationEditInProgress } from "./errors.js";
 import type { Database, Queryable } from "./database.js";
 import {
   changeAppLifecycle,
@@ -129,22 +130,26 @@ export interface PlazaService {
     input: SubmitInput,
     gitlabToken: string,
     idempotencyKey: string,
-    origin?: { mode: 'managed'; operationId: string; replacesPublicationId?: string; replaceActorUserId?: string },
+    origin?: {
+      mode: 'managed'; operationId: string; uploadLeaseUntil?: string;
+      replacesPublicationId?: string; replaceActorUserId?: string; editClaimId?: string;
+    },
   ): Promise<SubmitResult>;
   lookupManagedReceipt(input: SubmitInput, gitlabToken: string, idempotencyKey: string): Promise<SubmitResult | undefined>;
   publication(id: string, ticket: string, viewerId?: string): Promise<PublicationView>;
   receiptView(id: string, ticket: string, viewerId?: string): Promise<PublicationView>;
   managedReceipt(id: string, input: SubmitInput): Promise<SubmitResult>;
-  resumeCheckingPublication(id: string, input: SubmitInput): Promise<SubmitResult>;
+  resumeCheckingPublication(id: string, input: SubmitInput, editClaimId?: string): Promise<SubmitResult>;
   confirm(id: string, ticket: string, confirmation: { revision: number; digest: string }, viewerId?: string): Promise<PublicationView>;
   retry(id: string, ticket: string, viewerId?: string): Promise<PublicationView>;
   managementPublication(id: string, viewerId?: string): Promise<PublicationView>;
   managementConfirm(id: string, confirmation: { revision: number; digest: string }, viewerId?: string): Promise<PublicationView>;
   managementRetry(id: string, viewerId?: string): Promise<PublicationView>;
+  managementCancelPublication(id: string, viewerId?: string): Promise<{ cancelled: true; status: 'cancelled' }>;
   changeLifecycle(id: string, action: AppLifecycleAction, expectedAppRevision: number, expectedLifecycleRevision: number, viewerId?: string): Promise<AppLifecycleChange>;
-  list(options?: { query?: string; tags?: string[]; page?: number; pageSize?: number; includeHidden?: boolean; lifecycleStatus?: AppLifecycleStatus | 'all'; usage?: CatalogUsage; sort?: 'updated'; viewerId?: string; management?: boolean }): Promise<{ items: AppView[]; total: number; page: number; pageSize: number; tags: string[]; usageCounts: { platform: number; agent: number } }>;
+  list(options?: { query?: string; tags?: string[]; page?: number; pageSize?: number; includeHidden?: boolean; lifecycleStatus?: AppLifecycleStatus | 'all'; usage?: CatalogUsage; sort?: 'updated'; managementSort?: 'updated_desc' | 'updated_asc' | 'name_asc' | 'name_desc'; viewerId?: string; management?: boolean }): Promise<{ items: AppView[]; total: number; page: number; pageSize: number; tags: string[]; usageCounts: { platform: number; agent: number } }>;
   random(exclude?: string[], viewerId?: string): Promise<{ items: AppView[]; allShown: boolean }>;
-  smartSearch(query: string, viewerId?: string): Promise<{ mode: 'ai' | 'basic'; items: AppView[]; matches: Record<string, string[]>; reasons: Record<string, string>; question: string | null }>;
+  smartSearch(query: string, viewerId?: string): Promise<{ mode: 'ai' | 'basic'; items: AppView[]; matches: Record<string, string[]>; reasons: Record<string, string>; question: string | null; emptyGuidance?: SmartSearchEmptyGuidance }>;
   app(id: string, options?: { includeHidden?: boolean; viewerId?: string; management?: boolean }): Promise<AppView>;
   instructions(id: string, entryId: string, options?: { includeHidden?: boolean; viewerId?: string; management?: boolean }): Promise<{ text: string; compatibility: string[]; source: AppSource; instructionsPath: string; version: string; distribution: Record<string, unknown> }>;
   distributionPackage(id: string, assetId: string, viewerId?: string): Promise<{ id: string; sha256: string; bytes: Buffer }>;
@@ -152,6 +157,8 @@ export interface PlazaService {
 
 interface PublicationRecord {
   identity_required: boolean;
+  source_instance: string | null;
+  audience: string | null;
   id: string;
   actor_id: string;
   idempotency_digest: string;
@@ -338,7 +345,7 @@ export function createService(config: ServiceConfig): PlazaService {
     if (!/^[0-9a-f-]{36}$/i.test(id) || typeof ticket !== "string" || ticket.length > 256) throw notFound();
     const result = await config.db.query<PublicationRecord>("SELECT * FROM publications WHERE id = $1", [id]);
     const record = result.rows[0];
-    if (!record) throw notFound();
+    if (!record || !hasPublicationOrigin(record)) throw notFound();
     checkTicket(record, ticket);
     if (new Date(record.expires_at).getTime() <= Date.now()) {
       await config.db.query(
@@ -361,11 +368,26 @@ export function createService(config: ServiceConfig): PlazaService {
 
   async function loadManagementPublication(id: string, forWrite = false): Promise<PublicationRecord> {
     if (!/^[0-9a-f-]{36}$/i.test(id)) throw notFound();
-    const result = await config.db.query<PublicationRecord>('SELECT * FROM publications WHERE id = $1', [id]);
+    const result = await config.db.query<PublicationRecord>(
+      `SELECT * FROM publications WHERE id=$1 AND ${publicationScopeSql('$2', '$3')}`,
+      [id, instanceId, config.audience],
+    );
     const record = result.rows[0];
     if (!record) throw notFound();
     if (forWrite && new Date(record.expires_at).getTime() <= Date.now()) throw notFound();
     return record;
+  }
+
+  function hasPublicationOrigin(record: PublicationRecord): boolean {
+    return (record.source_instance === null || record.source_instance === instanceId)
+      && (record.audience === null || record.audience === config.audience);
+  }
+
+  async function rejectActivePublicationEdit(tx: Queryable, id: string) {
+    const edit = await tx.query(
+      'SELECT 1 FROM plaza_publication_edit_claims WHERE publication_id=$1 AND expires_at > now() LIMIT 1', [id],
+    );
+    if (edit.rows.length) throw publicationEditInProgress();
   }
 
   async function authorizePublication(queryable: Queryable, record: PublicationRecord, viewerId?: string, bindNew = false) {
@@ -456,7 +478,7 @@ export function createService(config: ServiceConfig): PlazaService {
       }
       visited.add(nextId);
       const next = (await config.db.query<PublicationRecord>('SELECT * FROM publications WHERE id = $1', [nextId])).rows[0];
-      if (!next || next.replaces_publication_id !== current.id || next.actor_id !== record.actor_id) {
+      if (!next || !hasPublicationOrigin(next) || next.replaces_publication_id !== current.id || next.actor_id !== record.actor_id) {
         throw new DomainError(409, 'PUBLICATION_STATE_CONFLICT', '原预览替代链路不一致，无法自动恢复。');
       }
       const nextInput = getInput(next);
@@ -719,7 +741,7 @@ export function createService(config: ServiceConfig): PlazaService {
   async function preparePreview(
     record: PublicationRecord,
     source: LoadedSource,
-    options?: { verifyCaller?: boolean; retryCallerId?: string; onlyFromStatuses?: PublicationStatus[] },
+    options?: { verifyCaller?: boolean; retryCallerId?: string; onlyFromStatuses?: PublicationStatus[]; editClaimId?: string },
   ): Promise<PublicationRecord> {
     validateTagReuse(source.manifest.tags, await catalogTags(config.db, config.audience, ALL_APP_LIFECYCLE_STATUSES));
     for (const pack of source.distributions) await storeDistribution(distributionDir, pack, config.staticDir);
@@ -765,6 +787,15 @@ export function createService(config: ServiceConfig): PlazaService {
           throw new DomainError(409, 'PUBLICATION_STATE_CONFLICT', '未找到待替代的原发布预览。');
         }
         if (replaced.superseded_by_publication_id === locked.id) return;
+        if (options?.editClaimId) {
+          const claim = await tx.query(
+            'SELECT 1 FROM plaza_publication_edit_claims WHERE publication_id=$1 AND claim_id=$2 AND expires_at > clock_timestamp()',
+            [replaced.id, options.editClaimId],
+          );
+          if (!claim.rows.length) throw publicationEditInProgress();
+        } else {
+          await rejectActivePublicationEdit(tx, replaced.id);
+        }
         if (replaced.status !== 'preview_ready' || replaced.confirmed_at !== null || replaced.superseded_by_publication_id !== null) {
           throw new DomainError(409, 'PUBLICATION_STATE_CONFLICT', '原预览已开始确认或已被其他修订替代，请刷新后查看最新状态。');
         }
@@ -1111,6 +1142,7 @@ export function createService(config: ServiceConfig): PlazaService {
       if (current.status !== "preview_ready" || current.revision !== revision || current.digest !== digest) {
         throw new DomainError(409, "SOURCE_MISMATCH", "确认参数与当前预览修订或摘要不一致，请刷新预览。");
       }
+      await rejectActivePublicationEdit(tx, id);
       await tx.query('DELETE FROM plaza_publication_confirm_claims WHERE publication_id = $1 AND expires_at <= now()', [id]);
       const claimId = randomUUID();
       await tx.query(
@@ -1281,6 +1313,14 @@ export function createService(config: ServiceConfig): PlazaService {
         const expiry = new Date(now.getTime() + PUBLICATION_TTL_MS);
         const projectId = validateProjectId(input.projectId);
         const created = await config.db.transaction(async (tx) => {
+          if (origin?.uploadLeaseUntil) {
+            const operation = await tx.query(
+              `SELECT id FROM managed_publish_operations WHERE id=$1 AND cancelled_at IS NULL
+                AND active_lease_until=$2::timestamptz AND active_lease_until > clock_timestamp() FOR UPDATE`,
+              [origin.operationId, origin.uploadLeaseUntil],
+            );
+            if (!operation.rows.length) throw operationCancelled();
+          }
           const needExistingCheck = Boolean(origin?.replacesPublicationId) || Boolean(config.analytics && !origin);
           const hasExistingApp = needExistingCheck
             ? Boolean((await tx.query<{ id: string }>(
@@ -1301,8 +1341,8 @@ export function createService(config: ServiceConfig): PlazaService {
                id, actor_id, idempotency_digest, request_hash, submission, status, revision,
                candidate_app_id, token_ciphertext, token_iv, token_auth_tag,
                next_action, expires_at, created_at, updated_at, identity_required,
-               replaces_publication_id, replace_actor_user_id, managed_operation_id
-             ) VALUES ($1, $2, $3, $4, $5::jsonb, 'checking', 1, $6, $7, $8, $9, 'checking', $10, $11, $11, $12, $13, $14, $15)
+               replaces_publication_id, replace_actor_user_id, managed_operation_id, source_instance, audience
+             ) VALUES ($1, $2, $3, $4, $5::jsonb, 'checking', 1, $6, $7, $8, $9, 'checking', $10, $11, $11, $12, $13, $14, $15, $16, $17)
              ON CONFLICT (actor_id, idempotency_digest) DO NOTHING RETURNING *`,
             [
               publicationId,
@@ -1320,6 +1360,8 @@ export function createService(config: ServiceConfig): PlazaService {
               origin?.replacesPublicationId ?? null,
               origin?.replaceActorUserId ?? null,
               origin?.operationId ?? null,
+              instanceId,
+              config.audience,
             ],
           );
           if (inserted.rows[0]) {
@@ -1358,7 +1400,7 @@ export function createService(config: ServiceConfig): PlazaService {
             [actorId, idempotencyDigest],
           )).rows[0];
           if (!existing) throw new Error("Idempotency conflict row was not visible.");
-          if (existing.request_hash !== requestHash) {
+          if (!hasPublicationOrigin(existing) || existing.request_hash !== requestHash) {
             throw new DomainError(409, "IDEMPOTENCY_CONFLICT", "相同幂等键已用于不同的候选内容。");
           }
           return { record: existing, isNew: false };
@@ -1376,7 +1418,7 @@ export function createService(config: ServiceConfig): PlazaService {
 
         try {
           const source = await load();
-          const prepared = await preparePreview(created.record, source, { onlyFromStatuses: ['checking'] });
+          const prepared = await preparePreview(created.record, source, { onlyFromStatuses: ['checking'], editClaimId: origin?.editClaimId });
           const effective = await resolveSupersededPublication(prepared);
           const succeeded = effective.status === 'registered' || effective.status === 'preview_ready';
           await finishAttempt(created.record.id, submitAttempt, succeeded ? 'success' : 'failure', succeeded ? undefined : (effective.error_code || undefined));
@@ -1395,17 +1437,17 @@ export function createService(config: ServiceConfig): PlazaService {
     async managedReceipt(id, input) {
       await cleanupExpiredTokens();
       const record = (await config.db.query<PublicationRecord>("SELECT * FROM publications WHERE id = $1", [id])).rows[0];
-      if (!record || record.request_hash !== hashInput(input)) throw new DomainError(409, "MANAGED_SOURCE_CONFLICT", "原发布回执与本次固定来源不一致，已停止恢复。");
+      if (!record || !hasPublicationOrigin(record) || record.request_hash !== hashInput(input)) throw new DomainError(409, "MANAGED_SOURCE_CONFLICT", "原发布回执与本次固定来源不一致，已停止恢复。");
       const effective = await resolveSupersededPublication(record);
       // Preview expiry must not hide completed history after ownership and source checks.
       if (effective.status !== 'registered' && new Date(effective.expires_at).getTime() <= Date.now()) throw new DomainError(410, "PUBLICATION_EXPIRED", "原发布回执已过期，请保留记录并准备新的版本预览。");
       return supersededSubmitView(record, effective);
     },
 
-    async resumeCheckingPublication(id, input) {
+    async resumeCheckingPublication(id, input, editClaimId) {
       await cleanupExpiredTokens();
       const record = (await config.db.query<PublicationRecord>("SELECT * FROM publications WHERE id = $1", [id])).rows[0];
-      if (!record || record.request_hash !== hashInput(input)) {
+      if (!record || !hasPublicationOrigin(record) || record.request_hash !== hashInput(input)) {
         throw new DomainError(409, "MANAGED_SOURCE_CONFLICT", "原发布回执与本次固定来源不一致，已停止恢复。");
       }
       if (record.status !== 'registered' && new Date(record.expires_at).getTime() <= Date.now()) {
@@ -1417,7 +1459,7 @@ export function createService(config: ServiceConfig): PlazaService {
       }
       try {
         const source = await assertAuthorAndSource(record);
-        const prepared = await preparePreview(record, source, { onlyFromStatuses: ['checking'] });
+        const prepared = await preparePreview(record, source, { onlyFromStatuses: ['checking'], editClaimId });
         const effective = await resolveSupersededPublication(prepared);
         return supersededSubmitView(prepared, effective);
       } catch (error) {
@@ -1438,7 +1480,7 @@ export function createService(config: ServiceConfig): PlazaService {
         "SELECT * FROM publications WHERE actor_id = $1 AND idempotency_digest = $2",
         [actorId, idempotencyDigest],
       )).rows[0];
-      if (!record) return undefined;
+      if (!record || !hasPublicationOrigin(record)) return undefined;
       if (record.request_hash !== requestHash) {
         throw new DomainError(409, "IDEMPOTENCY_CONFLICT", "相同幂等键已用于不同的候选内容。");
       }
@@ -1488,6 +1530,50 @@ export function createService(config: ServiceConfig): PlazaService {
     async managementRetry(id, viewerId) {
       await cleanupExpiredTokens();
       return retryPublication(await loadManagementPublication(id, true), 'management', viewerId);
+    },
+
+    async managementCancelPublication(id, viewerId) {
+      return config.db.transaction(async tx => {
+        const record = (await tx.query<PublicationRecord & { expired: boolean }>(
+          `SELECT *, expires_at <= now() AS expired FROM publications
+            WHERE id=$1 AND ${publicationScopeSql('$2', '$3')} FOR UPDATE`,
+          [id, instanceId, config.audience],
+        )).rows[0];
+        if (!record || !hasPublicationOrigin(record)) throw notFound();
+        const input = getInput(record);
+        const existingApp = await findAppByKey(tx, validateProjectId(input.projectId), input.appKey, true);
+        const scoped = await tx.query(
+          `SELECT id FROM publications WHERE id=$1 AND ${publicationScopeSql('$2', '$3')}`,
+          [id, instanceId, config.audience],
+        );
+        if (!scoped.rows.length) throw notFound();
+        await authorizePublication(tx, record, viewerId);
+        const claim = (await tx.query<{ user_id: string }>(
+          'SELECT user_id FROM plaza_publication_actors WHERE publication_id=$1', [id],
+        )).rows[0];
+        if (viewerId) {
+          if (!existingApp && claim?.user_id !== viewerId) throw notFound();
+        } else if (claim) {
+          throw notFound();
+        }
+        if (record.status === 'cancelled') throw new DomainError(409, 'PUBLICATION_CANCELLED', '该发布候选已取消。');
+        await rejectActivePublicationEdit(tx, id);
+        if (record.status === 'registered' || record.confirmed_at || (await tx.query(
+          'SELECT 1 FROM plaza_publication_confirm_claims WHERE publication_id=$1 AND expires_at > now() LIMIT 1', [id],
+        )).rows.length) {
+          throw new DomainError(409, 'PUBLICATION_CONFIRMATION_STARTED', '该发布候选已开始确认或已收录，不能取消。');
+        }
+        if (record.status === 'checking' && !record.expired) {
+          throw new DomainError(409, 'PUBLICATION_CHECKING_ACTIVE', '来源核验仍在执行中，暂不能取消。');
+        }
+        await tx.query(`UPDATE publications SET status='cancelled', next_action='complete', token_ciphertext=NULL,
+          token_iv=NULL, token_auth_tag=NULL, updated_at=now() WHERE id=$1`, [id]);
+        await tx.query('DELETE FROM plaza_publication_confirm_claims WHERE publication_id=$1 AND expires_at <= now()', [id]);
+        await appendBusinessFact(tx, 'publications', id, config.analytics, 'publication_state_changed', {
+          publicationId: id, fromState: record.status, toState: 'cancelled',
+        });
+        return { cancelled: true, status: 'cancelled' };
+      });
     },
 
     changeLifecycle(id, action, expectedAppRevision, expectedLifecycleRevision, viewerId) {
@@ -1541,7 +1627,7 @@ export function createService(config: ServiceConfig): PlazaService {
         const alternatives: string[] = [];
         for (const token of group) {
           params.push(token);
-          alternatives.push(tokenMatchPredicate(`$${params.length}`));
+          alternatives.push(options.managementSort ? managementTokenMatchPredicate(`$${params.length}`) : tokenMatchPredicate(`$${params.length}`));
         }
         filters.push(`(${alternatives.join(" OR ")})`);
       }
@@ -1571,14 +1657,22 @@ export function createService(config: ServiceConfig): PlazaService {
       const limitParam = `$${itemParams.length - 1}`;
       const offsetParam = `$${itemParams.length}`;
       const usageOrder = usage === undefined ? '' : `CASE WHEN ${HAS_WEB_ENTRY} THEN 0 ELSE 1 END, `;
-      const order = options.sort === 'updated' ? 's.created_at DESC, ' : usageOrder;
+      const managementOrder = {
+        updated_desc: "a.updated_at DESC, lower(s.manifest->>'name') ASC, a.id ASC",
+        updated_asc: "a.updated_at ASC, lower(s.manifest->>'name') ASC, a.id ASC",
+        name_asc: "lower(s.manifest->>'name') ASC, a.updated_at DESC, a.id ASC",
+        name_desc: "lower(s.manifest->>'name') DESC, a.updated_at DESC, a.id ASC",
+      } as const;
+      const publicCardSort = !options.managementSort && options.sort === 'updated';
+      const order = options.managementSort ? managementOrder[options.managementSort]
+        : `${publicCardSort ? 's.created_at DESC, ' : usageOrder}lower(s.manifest->>'name'), a.id`;
       const itemResult = await config.db.query<AppRecord>(
-        `${APP_SELECT} WHERE ${where} ORDER BY ${order}lower(s.manifest->>'name'), a.id LIMIT ${limitParam} OFFSET ${offsetParam}`,
+        `${APP_SELECT} WHERE ${where} ORDER BY ${order} LIMIT ${limitParam} OFFSET ${offsetParam}`,
         itemParams,
       );
       return {
         items: await attachVisibilities(
-          itemResult.rows.map((row) => options.sort === 'updated' ? publicCard(row) : appView(row, false)),
+          itemResult.rows.map((row) => publicCardSort ? publicCard(row) : appView(row, false)),
           options.viewerId,
         ),
         total,
@@ -1628,14 +1722,15 @@ export function createService(config: ServiceConfig): PlazaService {
       if (!text || text.length > 500) {
         throw new DomainError(400, 'VALIDATION_FAILED', 'query 必须是 1 到 500 个字符的文本。');
       }
+      const emptyGuidance = async (model?: SmartSearchAiRanking) => {
+        const visibleTags = await catalogTags(config.db, config.audience, ['published'], viewerId);
+        return buildSmartSearchRefinement(text, visibleTags, model);
+      };
       const tokens = searchTokens(text);
       // Recall-oriented matching: OR across all tokens (unlike list's group AND), so
       // natural-language filler words do not zero out the result set.
       const flatTokens = [...new Set(tokens.flat())].filter(token => token.length >= 2);
       const ai = config.smartSearchAi;
-      // Without a model and without a usable keyword there is no honest match; return
-      // empty instead of degenerating into an unfiltered recency list.
-      if (!flatTokens.length && !ai) return { mode: 'basic' as const, items: [], matches: {}, reasons: {}, question: null };
       // Keyword recall keeps a wide 100-app pool: the keyword path (and any degradation
       // from the model path) must not lose older, highly relevant apps to recency.
       const params: unknown[] = [config.audience, viewerId ?? null];
@@ -1698,7 +1793,11 @@ export function createService(config: ServiceConfig): PlazaService {
             reasons[pick.id] = pick.why.trim();
             if (items.length >= 3) break;
           }
-          return { mode: 'ai' as const, items: await attachVisibilities(items, viewerId), matches, reasons, question: sanitizeModelQuestion(ranking.question) };
+          const question = sanitizeModelQuestion(ranking.question);
+          return {
+            mode: 'ai' as const, items: await attachVisibilities(items, viewerId), matches, reasons, question,
+            ...(!items.length && !question ? { emptyGuidance: await emptyGuidance(ranking) } : {}),
+          };
         } catch {
           // Model unavailable or its reply was unusable: answer with the keyword path below.
         }
@@ -1712,7 +1811,10 @@ export function createService(config: ServiceConfig): PlazaService {
         })
         .sort((left, right) => right.relevance - left.relevance)
         .map(entry => entry.item);
-      return { mode: 'basic' as const, items: await attachVisibilities(ranked.slice(0, 8), viewerId), matches, reasons: {}, question: null };
+      return {
+        mode: 'basic' as const, items: await attachVisibilities(ranked.slice(0, 8), viewerId), matches, reasons: {}, question: null,
+        ...(!ranked.length ? { emptyGuidance: await emptyGuidance() } : {}),
+      };
     },
 
     async app(id, options = {}) {
@@ -1926,6 +2028,22 @@ function tokenMatchPredicate(placeholder: string) {
     SELECT 1 FROM jsonb_array_elements_text(${EFFECTIVE_TAGS}) AS tag(value)
      WHERE position(${placeholder} in lower(normalize(tag.value, NFKC))) > 0
   ))`;
+}
+
+function managementTokenMatchPredicate(placeholder: string) {
+  return `(${tokenMatchPredicate(placeholder)}
+    OR position(${placeholder} in lower(normalize(a.app_key, NFKC))) > 0
+    OR EXISTS (
+      SELECT 1 FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(s.manifest->'maintainers') = 'array'
+             THEN s.manifest->'maintainers' ELSE '[]'::jsonb END
+      ) AS maintainer(value)
+       WHERE position(${placeholder} in lower(normalize(
+         CASE WHEN jsonb_typeof(maintainer.value) = 'string' THEN maintainer.value #>> '{}'
+              ELSE COALESCE(maintainer.value->>'name', '') || ' ' || COALESCE(maintainer.value->>'nameEn', '') END,
+         NFKC
+       ))) > 0
+    ))`;
 }
 
 function searchTokens(query: string): string[][] {

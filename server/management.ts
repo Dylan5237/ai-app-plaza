@@ -2,12 +2,12 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { managementEnabled, type Config } from './config.js';
 import type { Database } from './domain/database.js';
-import type { ManagedPublisher } from './domain/managed-publisher.js';
+import { DomainError } from './domain/errors.js';
+import { uploadHasPublicationSql, uploadVisibilitySql, type ManagedPublisher } from './domain/managed-publisher.js';
 import { createPreviewAdministration } from './domain/preview-administration.js';
 import type { PlazaService } from './domain/service.js';
 import { registerManagementEditor } from './management-editor.js';
 import { registerManagementLifecycle } from './management-lifecycle.js';
-import { appAccessPredicate } from './domain/app-access.js';
 
 interface UploadRow {
   id: string;
@@ -29,16 +29,27 @@ export function registerManagement(app: FastifyInstance, config: Config, db: Dat
   if (!managementEnabled(config)) return;
   registerManagementLifecycle(app, config, db, service, managed);
   registerManagementEditor(app, config, db, service, managed);
-  const publications = createPreviewAdministration(db, { includeConfirmed: true, identityMode: !!config.tiangong,
-    sourceInstance: new URL(config.gitlabUrl).toString().replace(/\/+$/, '') });
+  const sourceInstance = new URL(config.gitlabUrl).toString().replace(/\/+$/, '');
+  const publications = createPreviewAdministration(db, { includeConfirmed: true, identityMode: !!config.tiangong, sourceInstance, audience: config.audience });
+  const paging = z.object({
+    query: z.string().max(200).default(''),
+    page: z.coerce.number().int().min(1).max(100000).default(1),
+    pageSize: z.coerce.number().int().min(1).max(100).default(20),
+  }).strict();
+
+  app.get('/api/management/pending', async request => {
+    const filters = paging.extend({
+      kind: z.enum(['all', 'publication', 'upload']).default('all'),
+      status: z.enum(['all', 'preview_ready', 'checking', 'failed', 'expired', 'uploading']).default('all'),
+      sort: z.enum(['updated_desc', 'updated_asc', 'created_desc']).default('updated_desc'),
+    }).parse(request.query);
+    return publications.pending({ ...filters, viewerId: request.plazaUserId, audience: config.audience }, managed);
+  });
 
   app.get('/api/management/publications', async request => {
-    const options = z.object({
-      query: z.string().max(200).default(''),
+    const options = paging.extend({
       status: z.enum(['all', 'preview_ready', 'checking', 'failed', 'expired']).default('all'),
-      page: z.coerce.number().int().min(1).max(100000).default(1),
-      pageSize: z.coerce.number().int().min(1).max(100).default(20),
-    }).strict().parse(request.query);
+    }).parse(request.query);
     return publications.list({ ...options, viewerId: request.plazaUserId });
   });
 
@@ -62,21 +73,24 @@ export function registerManagement(app: FastifyInstance, config: Config, db: Dat
     emptyBody.parse(request.body ?? {});
     return service.managementRetry(id, request.plazaUserId);
   });
+  app.post('/api/management/publications/:id/cancel', async request => {
+    const id = z.object({ id: z.string().uuid() }).strict().parse(request.params).id;
+    emptyBody.parse(request.body ?? {});
+    return service.managementCancelPublication(id, request.plazaUserId);
+  });
+  app.post('/api/management/uploads/:id/cancel', async request => {
+    const id = z.object({ id: z.string().uuid() }).strict().parse(request.params).id;
+    emptyBody.parse(request.body ?? {});
+    if (!managed) throw new DomainError(503, 'MANAGED_PUBLISH_DISABLED', '当前服务未启用统一托管发布。');
+    return managed.cancelUpload(id, { viewerId: request.plazaUserId, audience: config.audience, identityMode: !!config.tiangong });
+  });
 
   app.get('/api/management/uploads', async request => {
-    const options = z.object({
-      query: z.string().max(200).default(''),
-      page: z.coerce.number().int().min(1).max(100000).default(1),
-      pageSize: z.coerce.number().int().min(1).max(100).default(20),
-    }).strict().parse(request.query);
-    const params: unknown[] = [];
-    let where = 'operation.publication_id IS NULL';
-    if (config.tiangong) {
-      params.push(request.plazaUserId, new URL(config.gitlabUrl).toString().replace(/\/+$/, ''), config.audience);
-      where += ` AND EXISTS(SELECT 1 FROM catalog_apps a JOIN published_snapshots s ON s.id=a.current_snapshot_id
-        WHERE a.instance_id=$2 AND a.project_id=binding.project_id AND a.app_key=binding.app_key
-        AND s.audience=$3 AND ${appAccessPredicate('$1::uuid', true)})`;
-    }
+    const options = paging.parse(request.query);
+    const params: unknown[] = [sourceInstance, config.audience];
+    if (config.tiangong) params.push(request.plazaUserId ?? null);
+    let where = `NOT (${uploadHasPublicationSql}) AND operation.cancelled_at IS NULL
+      AND ${uploadVisibilitySql('$1', '$2', config.tiangong ? '$3::uuid' : undefined)}`;
     if (options.query.trim()) {
       const pattern = searchParam(options.query, params);
       where += ` AND (binding.app_key ILIKE ${pattern} OR operation.tag ILIKE ${pattern})`;

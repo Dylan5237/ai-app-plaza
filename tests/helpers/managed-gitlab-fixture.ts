@@ -43,6 +43,7 @@ export interface ManagedGitLabFixture {
     rejectCommitStatusOnNumber: number | null;
     failCommitReadback: boolean;
     rejectNextProjectStatus: number | null;
+    beforeWrite?: () => Promise<void>;
     rejectNextProjectReadbackStatus: number | null;
     dropNextProjectCreateResponse: boolean;
     nextProjectId: number;
@@ -75,6 +76,7 @@ export async function startManagedGitLabFixture(initialDefaultBranch: string | n
     rejectCommitStatusOnNumber: null as number | null,
     failCommitReadback: false,
     rejectNextProjectStatus: null as number | null,
+    beforeWrite: undefined as (() => Promise<void>) | undefined,
     rejectNextProjectReadbackStatus: null as number | null,
     dropNextProjectCreateResponse: false,
     nextProjectId: 100,
@@ -101,6 +103,7 @@ export async function startManagedGitLabFixture(initialDefaultBranch: string | n
     response.once("finish", done);
     response.once("close", () => { controller.abort(); done(); });
     if (state.delayMs) try { await pause(state.delayMs, undefined, { signal: controller.signal }); } catch { return; }
+    if (method !== "GET") await state.beforeWrite?.();
     if (method !== "GET") writes.push({ method, path: url.pathname });
     const send = (status: number, value: unknown) => {
       response.writeHead(status, { "Content-Type": "application/json" });

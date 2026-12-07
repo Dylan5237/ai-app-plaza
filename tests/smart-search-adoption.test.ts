@@ -66,7 +66,7 @@ test('author stats cover owned apps only and count exposure, details, usage and 
   const other = await seedTagCatalog(h.db, h.config.audience, ['他人'], 71);
   await h.db.query('UPDATE published_snapshots SET manifest = $2::jsonb WHERE id = $1', [other.snapshotId, JSON.stringify({ ...other.source, name: '他人应用' })]);
 
-  const memberView = await authorAppStats(h.db, settings, member.user.id);
+  const memberView = await authorAppStats(h.db, settings, member.user.id, h.config.audience);
   assert.equal(memberView.status, 'available');
   assert.deepEqual((memberView as any).items, [], 'non-owners see nothing');
 
@@ -88,7 +88,7 @@ test('author stats cover owned apps only and count exposure, details, usage and 
   // Management-context events must not count as public usage.
   await event('app_entry_clicked', { entryKind: 'web', entryContext: 'management', pageContext: 'management' }, seeded.appId, { heat: true });
 
-  const view = await authorAppStats(h.db, settings, admin.user.id) as any;
+  const view = await authorAppStats(h.db, settings, admin.user.id, h.config.audience) as any;
   assert.equal(view.items.length, 1, 'only owned apps are listed');
   const item = view.items[0];
   assert.equal(item.name, '作者数据测试应用');
@@ -99,12 +99,12 @@ test('author stats cover owned apps only and count exposure, details, usage and 
 
   // Taking an app offline (下架) must not erase its recent history for the author.
   await h.db.query("INSERT INTO catalog_app_lifecycle(app_id, status, revision, updated_at) VALUES($1,'offline',1,now())", [seeded.appId]);
-  const offlineView = await authorAppStats(h.db, settings, admin.user.id) as any;
+  const offlineView = await authorAppStats(h.db, settings, admin.user.id, h.config.audience) as any;
   assert.equal(offlineView.items.length, 1, 'offline apps keep their author stats history');
   assert.equal(offlineView.items[0].usages, 2);
   assert.equal(offlineView.items[0].exposed, 2);
   // Deleted apps leave the author view entirely.
   await h.db.query("UPDATE catalog_app_lifecycle SET status='deleted' WHERE app_id=$1", [seeded.appId]);
-  const deletedView = await authorAppStats(h.db, settings, admin.user.id) as any;
+  const deletedView = await authorAppStats(h.db, settings, admin.user.id, h.config.audience) as any;
   assert.deepEqual(deletedView.items, [], 'deleted apps drop out of the author view');
 });

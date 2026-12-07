@@ -140,6 +140,10 @@ const MIGRATIONS = [
     UNIQUE (binding_id, idempotency_digest)
   )`,
   `ALTER TABLE managed_publish_operations ADD COLUMN IF NOT EXISTS publication_id uuid REFERENCES publications(id)`,
+  `ALTER TABLE managed_publish_operations ADD COLUMN IF NOT EXISTS cancelled_at timestamptz`,
+  `ALTER TABLE managed_publish_operations ADD COLUMN IF NOT EXISTS active_lease_until timestamptz`,
+  `ALTER TABLE managed_publish_operations ADD COLUMN IF NOT EXISTS audience text`,
+  `ALTER TABLE managed_app_bindings ADD COLUMN IF NOT EXISTS source_instance text`,
   `ALTER TABLE managed_publish_operations ADD COLUMN IF NOT EXISTS operation_kind text NOT NULL DEFAULT 'full_source' CHECK (operation_kind IN ('full_source', 'metadata_patch'))`,
   `CREATE TABLE IF NOT EXISTS catalog_app_lifecycle (
     app_id uuid PRIMARY KEY REFERENCES catalog_apps(id),
@@ -156,6 +160,8 @@ const MIGRATIONS = [
   `ALTER TABLE publications ADD COLUMN IF NOT EXISTS superseded_by_publication_id uuid REFERENCES publications(id)`,
   `ALTER TABLE publications ADD COLUMN IF NOT EXISTS replace_actor_user_id uuid`,
   `ALTER TABLE publications ADD COLUMN IF NOT EXISTS managed_operation_id uuid`,
+  `ALTER TABLE publications ADD COLUMN IF NOT EXISTS source_instance text`,
+  `ALTER TABLE publications ADD COLUMN IF NOT EXISTS audience text`,
   `CREATE INDEX IF NOT EXISTS publications_replaces_idx ON publications (replaces_publication_id) WHERE replaces_publication_id IS NOT NULL`,
   `ALTER TABLE managed_publish_operations ADD COLUMN IF NOT EXISTS analytics_journal jsonb NOT NULL DEFAULT '[]'::jsonb`,
   `ALTER TABLE catalog_app_lifecycle ADD COLUMN IF NOT EXISTS analytics_journal jsonb NOT NULL DEFAULT '[]'::jsonb`,
@@ -258,6 +264,13 @@ const MIGRATIONS = [
   )`,
   `CREATE INDEX IF NOT EXISTS plaza_publication_confirm_claims_pub_idx
     ON plaza_publication_confirm_claims(publication_id, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS plaza_publication_edit_claims (
+    claim_id uuid PRIMARY KEY,
+    publication_id uuid NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
+    expires_at timestamptz NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS plaza_publication_edit_claims_pub_idx
+    ON plaza_publication_edit_claims(publication_id, expires_at)`,
   `CREATE TABLE IF NOT EXISTS plaza_smart_search_requests (
     id uuid PRIMARY KEY,
     description text NOT NULL,

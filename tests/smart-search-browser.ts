@@ -96,6 +96,7 @@ try {
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await page.locator('.smart-search .recommendation').first().waitFor();
   await page.getByText('当前为基础检索：按关键词匹配，不代表对任务的理解。').waitFor();
+  assert.equal(await page.getByTestId('empty-search-guidance').count(), 0, 'a successful search has no empty guidance');
   assert.equal(await page.getByText('上一轮结果', { exact: true }).count(), 0, 'fresh results are not marked as the previous round');
   const names = () => page.locator('.smart-search [data-active] .recommendation').evaluateAll(nodes => nodes.map(node => node.querySelector('.app-title')?.textContent?.trim()));
   assert.deepEqual(await names(), [daily.name], 'the best match renders first and secondary matches stay unmounted until expanded');
@@ -124,6 +125,7 @@ try {
   await composer.fill('图');
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await page.locator('.smart-search .msg-text').filter({ hasText: '没有匹配结果' }).waitFor();
+  assert.match(await page.getByTestId('empty-search-guidance').innerText(), /补上要做的动作和处理对象/);
   report.checks.push('single-keyword-honesty');
 
   // An unfinished draft marks the visible results as the previous round.
@@ -132,17 +134,53 @@ try {
   report.checks.push('stale-draft-tag');
 
   // No-match queries answer honestly with recovery actions instead of filler.
-  await composer.fill('完全不存在的需求词组');
+  await composer.fill('绘制销售趋势图');
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await page.locator('.smart-search .msg-text').filter({ hasText: '没有匹配结果' }).last().waitFor();
+  await page.getByTestId('empty-search-guidance').nth(1).waitFor();
   report.checks.push('no-match-honesty');
 
   // Empty results offer a one-click demand registration (anonymous submissions allowed).
-  await page.getByTestId('demand-register').click();
+  await page.getByTestId('demand-register').last().click();
   await page.getByTestId('demand-description').fill('帮我汇总每周门诊量并出图');
   await page.getByTestId('demand-submit').click();
   await page.getByText('已登记。我们会据此完善应用供给，感谢反馈。').waitFor();
   report.checks.push('demand-registration');
+
+  // Related published tags are browsable and keyword suggestions can start a fresh search.
+  await page.getByRole('button', { name: '新对话', exact: true }).click();
+  const originalQuery = '报';
+  const previousCompletions = analyticsEvents.filter(event => event.eventName === 'smart_search_completed').length;
+  await composer.fill(originalQuery);
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  const emptyGuidance = page.getByTestId('empty-search-guidance');
+  await emptyGuidance.getByText('均为改词建议，不代表已有对应应用', { exact: true }).waitFor();
+  await emptyGuidance.getByTestId('empty-search-tag').filter({ hasText: /^工时日报$/ }).click();
+  await page.locator('.catalog-results').getByTestId('app-card').first().waitFor();
+  assert.equal(await page.getByTestId('tag-chip').filter({ hasText: '工时日报' }).getAttribute('aria-pressed'), 'true');
+  await page.getByTestId('tab-search').click();
+  const refinement = emptyGuidance.getByTestId('empty-search-suggestion').filter({ hasText: /^工时日报$/ });
+  const draft = '正在编辑的草稿';
+  await composer.fill(draft);
+  await refinement.click();
+  assert.equal(await composer.inputValue(), `${draft} 工时日报`);
+  assert.equal(await composer.evaluate(element => element === document.activeElement), true, 'focus returns to the composer');
+  assert.equal(await page.locator('.smart-search .msg.user').count(), 1, 'a draft prevents automatic submission');
+  await composer.clear();
+  const [refinedRequest] = await Promise.all([
+    page.waitForRequest(request => new URL(request.url()).pathname === '/api/apps/smart-search'),
+    refinement.click(),
+  ]);
+  assert.equal(new URL(refinedRequest.url()).searchParams.get('query'), '工时日报');
+  const refinedResults = page.locator('.smart-search [data-active]');
+  await refinedResults.locator(`[data-app-id="${daily.id}"]`).waitFor();
+  assert.equal(await refinedResults.getByTestId('empty-search-guidance').count(), 0, 'guidance stays with the original empty turn');
+  const completions = () => analyticsEvents.filter(event => event.eventName === 'smart_search_completed').slice(previousCompletions);
+  for (let attempt = 0; attempt < 50 && completions().length < 2; attempt++) await page.waitForTimeout(100);
+  assert.equal(completions().length, 2);
+  assert.equal(completions()[1].attributes.suggested, true);
+  assert.equal(completions()[1].attributes.followUp, false);
+  assert.doesNotMatch(JSON.stringify(completions()), /报|suggestedQueries|emptyGuidance/, 'completion events never contain either query or guidance');
+  report.checks.push('empty-search-refinement');
 
   // Errors surface with a retry that recovers.
   await page.route('**/api/apps/smart-search*', route => route.abort('failed'));
@@ -221,6 +259,11 @@ try {
   await page.waitForFunction(id => !document.querySelector(`.smart-search [data-active] [data-app-id="${id}"]`), daily.id);
   assert.equal(await page.locator(`.smart-search [data-active] [data-app-id="${knowledge.id}"]`).count(), 1, 'remaining results stay visible');
   await page.unroute(`**/api/apps/${daily.id}`);
+  await page.route(`**/api/apps/${knowledge.id}`, route => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'APP_NOT_FOUND', message: '应用不存在。' } }) }));
+  await page.evaluate(() => dispatchEvent(new Event('focus')));
+  await page.getByTestId('empty-search-guidance').getByText(/这轮结果里的应用当前已无法查看/).waitFor();
+  assert.equal(await page.getByTestId('empty-search-tag').count(), 0, 'revalidation does not show tags from unavailable results');
+  await page.unroute(`**/api/apps/${knowledge.id}`);
   report.checks.push('focus-revalidates-results');
 
   // AI mode: a configured model ranks results, writes reasons and may ask one
@@ -256,6 +299,7 @@ try {
     await aiPage.getByRole('button', { name: '发送', exact: true }).click();
     await aiPage.getByText('已有工作记录，还是需要先收集？').waitFor();
     assert.equal(await aiPage.getByText('没有匹配结果').count(), 0, 'a clarifying question is not presented as a concluded empty search');
+    assert.equal(await aiPage.getByTestId('empty-search-guidance').count(), 0);
     llm.state.reply = () => ({ picks: [{ id: aiSeeded.appId, why: '整理已有记录即可。' }], question: null });
     await aiComposer.fill('已有工作记录');
     await aiPage.getByRole('button', { name: '发送', exact: true }).click();
@@ -263,6 +307,25 @@ try {
     const lastQuery = llm.state.requests.at(-1)!.body.messages[1].content;
     assert.match(lastQuery, /帮我整理日报/, 'the follow-up keeps the original task');
     assert.match(lastQuery, /补充：已有工作记录/, 'the follow-up carries the answer');
+
+    // Clicking a suggestion from an earlier empty turn starts a fresh task even with a pending question.
+    await aiPage.getByRole('button', { name: '新对话', exact: true }).click();
+    llm.state.reply = () => ({ picks: [], question: null, advice: '先用图表类型和数据对象查找。', suggestions: ['绘制销量图'] });
+    await aiComposer.fill('绘制销售趋势图');
+    await aiPage.getByRole('button', { name: '发送', exact: true }).click();
+    const aiGuidance = aiPage.getByTestId('empty-search-guidance');
+    await aiGuidance.getByText(/用常见同义词重试/).waitFor();
+    assert.equal(await aiGuidance.getByText('先用图表类型和数据对象查找。').count(), 0);
+    llm.state.reply = () => ({ picks: [], question: '你想分析哪个市场？' });
+    await aiComposer.fill('分析市场趋势');
+    await aiPage.getByRole('button', { name: '发送', exact: true }).click();
+    await aiPage.getByText('你想分析哪个市场？', { exact: true }).waitFor();
+    const [freshRequest] = await Promise.all([
+      aiPage.waitForRequest(request => new URL(request.url()).pathname === '/api/apps/smart-search'),
+      aiGuidance.getByTestId('empty-search-suggestion').filter({ hasText: /^绘制销量图$/ }).click(),
+    ]);
+    assert.equal(new URL(freshRequest.url()).searchParams.get('query'), '绘制销量图');
+    await aiPage.getByText('你想分析哪个市场？', { exact: true }).nth(1).waitFor();
 
     // Model output (reasons and questions) is untrusted: it must render as plain text.
     llm.state.reply = () => ({ picks: [{ id: aiSeeded.appId, why: '<img src=x onerror="window.__plazaXss=1">整理工时日报。' }], question: '需要 <script>window.__plazaXss=2</script> 补充材料吗？' });
@@ -342,6 +405,10 @@ try {
     await promptPage.getByRole('button', { name: '发送', exact: true }).click();
     await promptPage.locator('.smart-search [data-active] .recommendation').first().waitFor();
     assert.equal(promptLlm.state.requests.at(-1)!.body.messages[0].content, '浏览器自定义提示：只输出空 JSON。', 'a saved prompt reaches the model call');
+    promptLlm.state.reply = () => ({ picks: [], question: null });
+    const customRefinement = await promptHarness.service.smartSearch('绘制销售趋势图');
+    assert.equal(customRefinement.mode, 'ai');
+    assert.deepEqual(customRefinement.emptyGuidance?.suggestedQueries, ['销售趋势图']);
     await promptPage.goto(`${promptHarness.origin}/?space=smart-search`);
     await promptPage.getByTestId('prompt-reset').click();
     await promptPage.locator('.el-message-box').getByRole('button', { name: '恢复默认', exact: true }).click();
