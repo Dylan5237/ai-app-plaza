@@ -44,19 +44,44 @@ onMounted(load)
 </script>
 
 <template>
-  <main class="identity-groups">
-    <header><div><h1>成员与小组</h1><p>小组由广场维护。加入小组不代表拥有应用管理或审核权限。</p></div><el-button native-type="button"  @click="emit('close')">返回应用广场</el-button></header>
-    <p>成员来自已通过天宫核验并登录广场的用户；新成员需先登录一次。</p>
-    <div class="group-toolbar"><el-button native-type="button" type="primary" @click="edit()">新建小组</el-button><el-button native-type="button"  :disabled="loading" @click="load">刷新</el-button></div>
-    <p v-if="error && !editing" role="alert">{{ error }}</p>
-    <p v-if="loading" role="status">正在读取成员与小组…</p>
-    <p v-else-if="!groups.length && !error">暂无小组。</p>
-    <el-table v-else :data="groups" aria-label="广场小组">
-      <el-table-column label="小组" prop="name" />
-      <el-table-column label="状态"><template #default="{ row }">{{ row.enabled ? '启用' : '停用' }}</template></el-table-column>
-      <el-table-column label="成员"><template #default="{ row }">{{ row.members.length }} 人</template></el-table-column>
-      <el-table-column label="操作"><template #default="{ row }"><el-button  native-type="button" :aria-label="`编辑 ${row.name}`" @click="edit(row)">编辑</el-button></template></el-table-column>
-    </el-table>
+  <main class="identity-groups" aria-labelledby="groups-title">
+    <header class="page-head">
+      <div>
+        <div class="eyebrow">管理中心 <span>·</span> 成员与小组</div>
+        <h1 id="groups-title">成员与小组</h1>
+        <p>小组由广场维护，用于限定分享可见范围；加入小组不代表拥有应用管理、维护或审核权限。</p>
+      </div>
+      <div class="page-head-actions">
+        <el-button native-type="button" type="primary" @click="edit()">新建小组</el-button>
+        <el-button native-type="button" :disabled="loading" @click="load">刷新</el-button>
+        <el-button native-type="button" @click="emit('close')">返回应用广场</el-button>
+      </div>
+    </header>
+    <p class="context-note">成员来自已通过天宫核验并登录广场的用户；新成员需先登录一次。</p>
+    <div v-if="error && !editing" class="state error" role="alert">
+      <span>{{ error }}</span>
+      <el-button native-type="button" size="small" :disabled="loading" @click="load">重试</el-button>
+    </div>
+    <div v-if="loading" class="state" role="status">正在读取成员与小组…</div>
+    <section v-else class="center-table" v-loading="loading">
+      <el-table :data="groups" row-key="id" empty-text="暂无小组。" aria-label="广场小组">
+        <el-table-column label="小组" prop="name" min-width="200">
+          <template #default="{ row }"><strong class="cell-main">{{ row.name }}</strong></template>
+        </el-table-column>
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }"><el-tag :type="row.enabled ? 'success' : 'info'" effect="light">{{ row.enabled ? '启用' : '停用' }}</el-tag></template>
+        </el-table-column>
+        <el-table-column label="成员" width="120">
+          <template #default="{ row }"><span class="cell-count">{{ row.members.length }} 人</span></template>
+        </el-table-column>
+        <el-table-column label="操作" width="110">
+          <template #default="{ row }"><el-button native-type="button" link type="primary" :aria-label="`编辑 ${row.name}`" @click="edit(row)">编辑</el-button></template>
+        </el-table-column>
+      </el-table>
+      <footer class="center-footer" data-testid="groups-footer">
+        <span>共 {{ groups.length }} 个小组 · 已登记成员 {{ users.length }} 人</span>
+      </footer>
+    </section>
     <el-dialog v-model="editing" :title="form.id ? '编辑小组' : '新建小组'" width="min(600px, 92vw)" :close-on-click-modal="false" :before-close="done => { if (!saving) done() }">
         <label class="field-label" for="group-name">小组名称</label><el-input id="group-name" v-model="form.name" maxlength="80" :disabled="saving" />
         <label class="field-label" for="group-members">成员</label>
@@ -70,7 +95,7 @@ onMounted(load)
         <p v-if="removed.length">移出成员：{{ removed.map(userName).join('、') }}</p>
         <p>移出成员或停用小组后，该小组不再提供相应的分享访问资格；独立授权不随之撤销。此操作不改变应用归属。</p>
       </div>
-      <p v-if="error" role="alert">{{ error }}</p>
+      <div v-if="error" class="state error dialog-error" role="alert"><span>{{ error }}</span></div>
       <template #footer>
         <el-button native-type="button" :disabled="saving" @click="editing = false">取消</el-button>
         <el-button native-type="button" type="primary" :disabled="saving || !form.name.trim() || !changed" @click="save">{{ saving ? '正在保存…' : '确认保存小组' }}</el-button>
@@ -80,16 +105,26 @@ onMounted(load)
 </template>
 
 <style scoped>
-.identity-groups { flex: 1; min-height: 0; overflow: auto; padding: 26px 32px 32px; background: var(--plaza-canvas); color: var(--plaza-ink); }
-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; }
+.identity-groups { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 14px; padding: 26px 32px 32px; background: var(--plaza-canvas); color: var(--plaza-ink); }
+.page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.eyebrow { margin: 0 0 6px; color: var(--plaza-muted); font-size: 12px; letter-spacing: .06em; }
+.eyebrow span { color: var(--plaza-line); }
 h1 { margin: 0; color: var(--plaza-ink); font-size: 27px; font-weight: 680; line-height: 36px; letter-spacing: -.025em; }
-header p { margin: 7px 0 0; color: var(--plaza-muted); font-size: 12.5px; line-height: 20px; }
-p { line-height: 1.7; color: var(--plaza-text); }
-.group-toolbar { display: flex; gap: 10px; margin: 18px 0; }
+.page-head p { margin: 6px 0 0; color: var(--plaza-muted); font-size: 12.5px; line-height: 20px; }
+.page-head-actions { display: flex; flex: none; flex-wrap: wrap; gap: 8px; }
+.context-note { margin: 0; color: var(--plaza-muted); font-size: 12px; line-height: 1.7; }
+.state { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border: 1px solid var(--plaza-line); border-radius: 10px; background: var(--plaza-surface); font-size: 13px; color: var(--plaza-text); }
+.state.error { border-color: #f3c6c6; background: #fdf1f1; color: var(--plaza-danger); }
+.center-table { border: 1px solid rgb(32 42 59 / .07); border-radius: 14px; overflow: hidden; background: var(--plaza-surface); box-shadow: 0 1px 2px rgb(28 37 51 / .03); }
+.identity-groups :deep(.el-table) { width: 100%; background: transparent; }
+.center-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 8px 16px; border-top: 1px solid rgb(32 42 59 / .06); color: var(--plaza-muted); font-size: 12px; }
+.cell-main { color: var(--plaza-ink); font-weight: 600; }
+.cell-count { color: var(--plaza-muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .field-label { display: block; margin: 18px 0 8px; }
-[role="alert"] { color: var(--plaza-danger); }
-.group-confirm { margin-top: 18px; padding: 12px 16px; background: var(--plaza-brand-soft); border-radius: 10px; overflow-wrap: anywhere; }
-.identity-groups :deep(.el-table) { border: 1px solid rgb(32 42 59 / .07); border-radius: 14px; background: var(--plaza-surface); }
-@media(max-width:650px) { .identity-groups { padding: 20px 16px; } header { flex-wrap: wrap; gap: 10px; } }
-@media(max-width:600px) { .identity-groups { padding: 18px; } header { align-items: flex-start; } }
+.group-confirm { margin-top: 18px; padding: 12px 14px; background: var(--plaza-canvas); border-radius: var(--plaza-control-radius, 9px); color: var(--plaza-muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.group-confirm p { margin: 0; line-height: 1.7; color: inherit; }
+.group-confirm p + p { margin-top: 6px; }
+.dialog-error { margin-top: 14px; }
+@media(max-width:650px) { .identity-groups { padding: 20px 16px; } .page-head { flex-wrap: wrap; gap: 10px; } }
+@media(max-width:600px) { .identity-groups { padding: 18px; } .page-head { align-items: flex-start; } }
 </style>

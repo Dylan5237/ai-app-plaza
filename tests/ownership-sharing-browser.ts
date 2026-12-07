@@ -350,8 +350,122 @@ try {
     await coldAdminContext.close();
   }
 
+  const ux007AppIds: string[] = [];
+  for (let idx = 10; idx <= 18; idx++) {
+    const appId = randomUUID();
+    const snapshotId = randomUUID();
+    const appManifest = {
+      ...target.source,
+      appKey: `ux007-app-${idx}`,
+      name: `治理分页测试应用-${idx}`,
+      projectVersion: `2.${idx}.0`,
+    };
+    const updatedAt = new Date(Date.UTC(2026, 0, idx)).toISOString();
+    await h.db.query(
+      `INSERT INTO catalog_apps (id, instance_id, project_id, app_key, revision, created_at, updated_at)
+       VALUES ($1, 'fixture-instance', $2, $3, 1, $4, $4)`,
+      [appId, String(idx), appManifest.appKey, updatedAt],
+    );
+    await h.db.query(
+      `INSERT INTO published_snapshots (id, app_id, commit_sha, manifest_path, tag, digest, audience, version, manifest, documents, search_text, project_url, source_created_at, created_at)
+       VALUES ($1, $2, $3, 'ai-app.json', $4, $5, $6, $7, $8::jsonb, '{}'::jsonb, 'ux007 fixture', 'https://example.invalid/source', $9, $9)`,
+      [snapshotId, appId, SHA, `v${appManifest.projectVersion}`, 'e'.repeat(64), h.config.audience, appManifest.projectVersion, JSON.stringify(appManifest), updatedAt],
+    );
+    await h.db.query('UPDATE catalog_apps SET current_snapshot_id=$2 WHERE id=$1', [appId, snapshotId]);
+    if (idx >= 14) {
+      await h.db.query(`INSERT INTO catalog_app_lifecycle (app_id, status, revision, updated_at) VALUES ($1, $2, 1, $3)`, [appId, idx === 14 ? 'deleted' : 'published', updatedAt]);
+      await h.db.query(`INSERT INTO plaza_app_access (app_id, owner_id, scope) VALUES ($1, $2, 'all')`, [appId, admin.user.id]);
+    } else if (idx === 13) {
+      await h.db.query(`INSERT INTO catalog_app_lifecycle (app_id, status, revision, updated_at) VALUES ($1, 'offline', 1, $2)`, [appId, updatedAt]);
+    }
+    ux007AppIds.push(appId);
+  }
+  for (let idx = 1; idx <= 10; idx++) {
+    const uid = randomUUID();
+    const padded = String(idx).padStart(2, '0');
+    await h.db.query(
+      `INSERT INTO plaza_identities (id, source, subject, name, account, verified_at)
+       VALUES ($1, 'tiangong', $2, $3, $4, now())`,
+      [uid, `92233720368547760${padded}`, `分页成员-${padded}`, `page.user${padded}`],
+    );
+    if (idx <= 2) {
+      await h.db.query(`INSERT INTO plaza_platform_roles (user_id, role, revision) VALUES ($1, 'administrator', 1)`, [uid]);
+    }
+  }
+
+  const ux007Context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  const uxPage = await ux007Context.newPage();
+  uxPage.on('pageerror', error => errors.push(error.message));
+  try {
+    await uxPage.addInitScript(() => localStorage.setItem('fixture-sky-token', 'fixture-admin'));
+    await uxPage.goto(`${h.origin}/plaza/?space=governance`);
+    await uxPage.getByRole('heading', { name: '应用负责人', exact: true }).waitFor();
+    const govSummary = uxPage.getByTestId('governance-summary');
+    assert.match(await govSummary.getByRole('button', { name: /全部纳管应用/ }).innerText(), /12/);
+    assert.match(await govSummary.getByRole('button', { name: /待指定负责人/ }).innerText(), /5/);
+    assert.match(await govSummary.getByRole('button', { name: /已指定负责人/ }).innerText(), /7/);
+    const govPagination = uxPage.getByTestId('center-pagination');
+    await govPagination.getByText('共 12 项', { exact: true }).waitFor();
+    assert.equal(await uxPage.locator('.center-table tbody tr').count(), 10);
+    await govPagination.locator('.el-pager li').filter({ hasText: /^\s*2\s*$/ }).click();
+    assert.equal(await uxPage.locator('.center-table tbody tr').count(), 2);
+    await govPagination.locator('.el-pager li').filter({ hasText: /^\s*1\s*$/ }).click();
+
+    await govSummary.getByRole('button', { name: /待指定负责人/ }).click();
+    assert.equal(await govSummary.getByRole('button', { name: /待指定负责人/ }).getAttribute('aria-pressed'), 'true');
+    await govPagination.getByText('显示 5 / 共 12 项', { exact: true }).waitFor();
+    await select(uxPage, '按上架状态筛选', '已下架');
+    await govPagination.getByText('显示 1 / 共 12 项', { exact: true }).waitFor();
+    const offlineGovRow = uxPage.getByRole('row').filter({ hasText: '治理分页测试应用-13' });
+    await offlineGovRow.getByText('v2.13.0', { exact: true }).waitFor();
+    await offlineGovRow.getByText('已下架', { exact: true }).waitFor();
+    await offlineGovRow.getByText('未指定', { exact: true }).waitFor();
+    await uxPage.getByTestId('center-reset-filters').click();
+    await govPagination.getByText('共 12 项', { exact: true }).waitFor();
+    await uxPage.getByTestId('center-search-input').fill('v2.14.0');
+    await govPagination.getByText('显示 1 / 共 12 项', { exact: true }).waitFor();
+    const deletedGovRow = uxPage.getByRole('row').filter({ hasText: '治理分页测试应用-14' });
+    await deletedGovRow.getByText('已删除', { exact: true }).waitFor();
+    await deletedGovRow.getByText('已归属', { exact: true }).waitFor();
+    await uxPage.getByTestId('center-search-input').fill('');
+    await uxPage.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await uxPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'governance fits 390px without horizontal page overflow');
+
+    await uxPage.setViewportSize({ width: 1280, height: 720 });
+    await uxPage.goto(`${h.origin}/plaza/?space=administrators`);
+    await uxPage.getByRole('heading', { name: '管理员配置', exact: true }).waitFor();
+    const admSummary = uxPage.getByTestId('administrators-summary');
+    assert.match(await admSummary.getByRole('button', { name: /平台成员总数/ }).innerText(), /12/);
+    assert.match(await admSummary.getByRole('button', { name: /超级管理员/ }).innerText(), /1/);
+    assert.match(await admSummary.getByRole('button', { name: /^管理员/ }).innerText(), /2/);
+    const admPagination = uxPage.getByTestId('center-pagination');
+    await admPagination.getByText('共 12 项', { exact: true }).waitFor();
+    assert.equal(await uxPage.locator('.center-table tbody tr').count(), 10);
+    await admPagination.locator('.el-pager li').filter({ hasText: /^\s*2\s*$/ }).click();
+    assert.equal(await uxPage.locator('.center-table tbody tr').count(), 2);
+    await admPagination.locator('.el-pager li').filter({ hasText: /^\s*1\s*$/ }).click();
+
+    await admSummary.getByRole('button', { name: /超级管理员/ }).click();
+    assert.equal(await admSummary.getByRole('button', { name: /超级管理员/ }).getAttribute('aria-pressed'), 'true');
+    await admPagination.getByText('显示 1 / 共 12 项', { exact: true }).waitFor();
+    await select(uxPage, '按平台角色筛选', '普通成员');
+    await admPagination.getByText('显示 9 / 共 12 项', { exact: true }).waitFor();
+    for (const btn of await admSummary.getByRole('button').all()) {
+      assert.equal(await btn.getAttribute('aria-pressed'), 'false', 'member filter clears admin KPI highlight');
+    }
+    await uxPage.getByTestId('center-search-input').fill('page.user05');
+    await admPagination.getByText('显示 1 / 共 12 项', { exact: true }).waitFor();
+    await uxPage.getByRole('row').filter({ hasText: '分页成员-05（page.user05）' }).getByText('应用发现与个人应用维护', { exact: true }).waitFor();
+    await uxPage.getByTestId('center-reset-filters').click();
+    await admPagination.getByText('共 12 项', { exact: true }).waitFor();
+    await uxPage.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await uxPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'administrators fits 390px without horizontal page overflow');
+  } finally {
+    await ux007Context.close();
+  }
+
   assert.deepEqual(errors, []);
-  await writeFile('artifacts/ownership-sharing-browser.json', JSON.stringify({ status: 'PASS', environment: 'synthetic Tiangong and local PostgreSQL engine', checks: ['explicit legacy assignment preserves public audience', 'same-request recovery for uncertain sharing', 'current group membership', 'maintenance cannot delegate', 'receiver-confirmed ownership handoff', 'super administrator cannot read private body implicitly', 'administrator-only real dashboard', 'revocation clears displayed data and navigation', 'authenticated private package download and logout race', '390px layout'], errors }, null, 2));
+  await writeFile('artifacts/ownership-sharing-browser.json', JSON.stringify({ status: 'PASS', environment: 'synthetic Tiangong and local PostgreSQL engine', checks: ['explicit legacy assignment preserves public audience', 'same-request recovery for uncertain sharing', 'current group membership', 'maintenance cannot delegate', 'receiver-confirmed ownership handoff', 'super administrator cannot read private body implicitly', 'administrator-only real dashboard', 'revocation clears displayed data and navigation', 'authenticated private package download and logout race', 'UX-007 unified governance and administrators views (KPI, search, filters, pagination, 390px)', '390px layout'], errors }, null, 2));
   console.log('PASS: ownership, sharing, maintenance, role administration and real dashboard integration (synthetic Tiangong).');
 } catch (error) {
   await page.screenshot({ path: 'artifacts/ownership-failure.png', fullPage: true });
