@@ -163,7 +163,7 @@ export function createPreviewAdministration(db: Database, options: {
       if (filters.query.trim()) {
         params.push(`%${filters.query.trim().replace(/[\\%_]/g, '\\$&')}%`);
         const pattern = `$${params.length}`;
-        matchingQuery = `WHERE app_key ILIKE ${pattern} OR version ILIKE ${pattern} OR ${manifestMatches('manifest', pattern)}`;
+        matchingQuery = `WHERE app_key ILIKE ${pattern} OR version ILIKE ${pattern} OR (version <> '' AND ('v' || ltrim(version, 'vV')) ILIKE ${pattern}) OR ${manifestMatches('manifest', pattern)}`;
       }
       const candidates = `WITH pending AS (
         SELECT ${FIELDS}, 'publication' AS record_kind,

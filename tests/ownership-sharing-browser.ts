@@ -24,7 +24,9 @@ const memberLabel = '测试普通成员（fixture.member）', adminLabel = '测�
 async function select(surface: Page, name: string, option: string) {
   const combobox = surface.getByRole('combobox', { name, exact: true });
   await combobox.press('ArrowDown');
-  await surface.getByRole('option', { name: option, exact: true }).click();
+  const controlsId = await combobox.getAttribute('aria-controls');
+  const scope = controlsId ? surface.locator(`[id="${controlsId}"]`) : surface;
+  await scope.getByRole('option', { name: option, exact: true }).click();
   if (await combobox.getAttribute('aria-expanded') === 'true') {
     await surface.keyboard.press('Escape');
   }
@@ -428,8 +430,31 @@ try {
     await deletedGovRow.getByText('已删除', { exact: true }).waitFor();
     await deletedGovRow.getByText('已归属', { exact: true }).waitFor();
     await uxPage.getByTestId('center-search-input').fill('');
+    const assertTableScrollable = async (label: string) => {
+      const result = await uxPage.evaluate(() => {
+        const container = document.querySelector('.administration-center') as HTMLElement;
+        const tableWrap = document.querySelector('.administration-center .center-table') as HTMLElement;
+        const footer = document.querySelector('[data-testid="center-pagination"]') as HTMLElement;
+        const lastRow = document.querySelector('.administration-center .center-table tbody tr:last-child') as HTMLElement;
+        container.scrollTop = container.scrollHeight;
+        const r = {
+          tableHeight: tableWrap.getBoundingClientRect().height,
+          lastRowBottom: lastRow.getBoundingClientRect().bottom,
+          footerBottom: footer.getBoundingClientRect().bottom,
+          viewportHeight: innerHeight,
+          scrollOverflow: document.documentElement.scrollWidth > innerWidth,
+        };
+        container.scrollTop = 0;
+        return r;
+      });
+      assert.ok(result.tableHeight >= 300, `${label}: table wrapper should not collapse (${result.tableHeight}px)`);
+      assert.ok(result.lastRowBottom <= result.viewportHeight + 1, `${label}: last row reachable on scroll`);
+      assert.ok(result.footerBottom <= result.viewportHeight + 1, `${label}: footer pagination reachable on scroll`);
+      assert.equal(result.scrollOverflow, false, `${label}: no horizontal overflow`);
+    };
+    await assertTableScrollable('governance 1280x720');
     await uxPage.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await uxPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'governance fits 390px without horizontal page overflow');
+    await assertTableScrollable('governance 390x844');
 
     await uxPage.setViewportSize({ width: 1280, height: 720 });
     await uxPage.goto(`${h.origin}/plaza/?space=administrators`);
@@ -441,6 +466,7 @@ try {
     const admPagination = uxPage.getByTestId('center-pagination');
     await admPagination.getByText('共 12 项', { exact: true }).waitFor();
     assert.equal(await uxPage.locator('.center-table tbody tr').count(), 10);
+    await assertTableScrollable('administrators 1280x720');
     await admPagination.locator('.el-pager li').filter({ hasText: /^\s*2\s*$/ }).click();
     assert.equal(await uxPage.locator('.center-table tbody tr').count(), 2);
     await admPagination.locator('.el-pager li').filter({ hasText: /^\s*1\s*$/ }).click();
@@ -459,7 +485,65 @@ try {
     await uxPage.getByTestId('center-reset-filters').click();
     await admPagination.getByText('共 12 项', { exact: true }).waitFor();
     await uxPage.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await uxPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'administrators fits 390px without horizontal page overflow');
+    await assertTableScrollable('administrators 390x844');
+
+    // Verify 409 -> refresh (stale green notice) -> 503 preserves retry button & 503 post-save reload keeps existing rows.
+    await uxPage.setViewportSize({ width: 1280, height: 720 });
+    await uxPage.getByTestId('center-search-input').fill('分页成员');
+    await admPagination.getByText('显示 10 / 共 12 项', { exact: true }).waitFor();
+    let adminPutAttempts = 0;
+    await uxPage.route('**/api/access/administrators', route => {
+      if (route.request().method() !== 'PUT') return route.continue();
+      adminPutAttempts++;
+      if (adminPutAttempts === 1) return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: { code: 'REVISION_CONFLICT', message: '管理员配置已变化，请刷新核对。' } }) });
+      if (adminPutAttempts === 2) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'SERVICE_UNAVAILABLE', message: '保存暂不可用' } }) });
+      return route.continue();
+    });
+    const pagedRow1 = uxPage.getByRole('row').filter({ hasText: '分页成员-01（page.user01）' });
+    const pagedRow2 = uxPage.getByRole('row').filter({ hasText: '分页成员-02（page.user02）' });
+    await pagedRow1.getByRole('button', { name: '调整角色', exact: true }).click();
+    await select(uxPage, '平台角色', '超级管理员');
+    const centerRoleDialog = uxPage.getByRole('dialog', { name: '调整平台角色', exact: true });
+    await centerRoleDialog.getByRole('button', { name: '确认更改角色', exact: true }).click();
+    await centerRoleDialog.getByRole('alert').filter({ hasText: '填写内容已保留' }).waitFor();
+    await centerRoleDialog.getByRole('button', { name: '刷新记录并保留填写', exact: true }).click();
+    await centerRoleDialog.getByText('记录已刷新。填写内容已保留，请核对后重新确认。', { exact: true }).waitFor();
+    await centerRoleDialog.getByRole('button', { name: '确认更改角色', exact: true }).click();
+    await centerRoleDialog.getByRole('alert').filter({ hasText: '操作结果尚未确认' }).waitFor();
+    await centerRoleDialog.getByRole('button', { name: '取消', exact: true }).click();
+    await centerRoleDialog.waitFor({ state: 'hidden' });
+    const warnRetry = uxPage.locator('.administration-center > .state.warn').getByRole('button', { name: '核对并重试原操作', exact: true });
+    await warnRetry.waitFor();
+    assert.equal(await uxPage.locator('.administration-center > .state.ok').count(), 0, 'uncertain state clears stale green refresh notice');
+    await pagedRow2.getByRole('button', { name: '调整角色', exact: true }).click();
+    await uxPage.getByRole('button', { name: '继续原操作', exact: true }).click();
+    assert.equal(await warnRetry.count(), 1, 'continuing pending request keeps retry recovery bar visible');
+    await warnRetry.click();
+    await uxPage.locator('.administration-center > .state.ok').filter({ hasText: '管理员配置已保存并回读。' }).waitFor();
+    await pagedRow1.getByRole('cell', { name: '超级管理员', exact: true }).waitFor();
+    await uxPage.unroute('**/api/access/administrators');
+
+    let failNextAdminGet = true;
+    await uxPage.route('**/api/access/administrators', route => {
+      if (route.request().method() === 'GET' && failNextAdminGet) {
+        failNextAdminGet = false;
+        return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'SERVICE_UNAVAILABLE', message: '列表刷新暂不可用' } }) });
+      }
+      return route.continue();
+    });
+    await pagedRow2.getByRole('button', { name: '调整角色', exact: true }).click();
+    await select(uxPage, '平台角色', '普通成员');
+    await centerRoleDialog.getByRole('button', { name: '确认更改角色', exact: true }).click();
+    await centerRoleDialog.waitFor({ state: 'hidden' });
+    await uxPage.locator('.administration-center > .state.ok').filter({ hasText: '管理员配置已保存并回读。' }).waitFor();
+    const reloadError = uxPage.locator('.administration-center > .state.error');
+    await reloadError.filter({ hasText: '列表刷新暂不可用' }).waitFor();
+    await admPagination.getByText('显示 10 / 共 12 项', { exact: true }).waitFor();
+    assert.equal(await uxPage.locator('.center-table tbody tr').count(), 10, '5xx reload keeps previously rendered rows');
+    await reloadError.getByRole('button', { name: '重试', exact: true }).click();
+    await reloadError.waitFor({ state: 'hidden' });
+    await pagedRow2.getByRole('cell', { name: '普通成员', exact: true }).waitFor();
+    await uxPage.unroute('**/api/access/administrators');
   } finally {
     await ux007Context.close();
   }

@@ -34,6 +34,10 @@ test('pending list capabilities and publication cancellation share the state and
   assert.deepEqual(ascending.items.map((item: any) => item.id),
     (await Promise.all([1, 2, 3].map(page => pending(`?sort=updated_asc&pageSize=1&page=${page}`)))).map(page => page.items[0].id));
   assert.equal((await pending('?query=Local%20Fixture%20Author%20B&kind=publication')).total, 1);
+  assert.deepEqual((await pending('?query=v1.0.0')).items.map((item: any) => item.id), [id]);
+  assert.deepEqual((await pending('?query=V1.0.0')).items.map((item: any) => item.id), [id]);
+  assert.deepEqual((await pending('?query=v0.1.0')).items.map((item: any) => item.id), [upload]);
+  assert.deepEqual((await pending('?query=0.1.0')).items.map((item: any) => item.id), [upload]);
   assert.equal((await pending('?kind=upload&status=preview_ready')).total, 0);
   assert.equal((await pending('?kind=upload&status=uploading')).items[0].id, upload);
   await h.db.query('UPDATE managed_publish_operations SET publication_id=NULL WHERE publication_id=$1', [id]);
@@ -75,6 +79,16 @@ test('pending list capabilities and publication cancellation share the state and
   assert.equal(await find(id), undefined);
   assert.equal((await h.service.app(h.seeds.update.appId)).version, '1.0.0');
   assert.equal(h.gitlab.state.writes.length, writes);
+
+  // Blank versions must not be falsely matched when querying a standalone 'v'.
+  const blankBinding = randomUUID(), blankOp = randomUUID();
+  const sourceInstance = h.gitlab.url.replace(/\/+$/, '');
+  await h.db.query('INSERT INTO managed_app_bindings(id,app_key,source_instance,publish_key_digest,created_at,updated_at) VALUES($1,$2,$3,$4,now(),now())',
+    [blankBinding, 'blank-tag-key', sourceInstance, randomUUID()]);
+  await h.db.query(`INSERT INTO managed_publish_operations(id,binding_id,idempotency_digest,request_digest,manifest_path,branch,tag,status,created_at,updated_at,audience)
+    VALUES($1,$2,$3,'fixture','ai-app.json','main','','prepared',now()-interval '3 minutes',now()-interval '3 minutes',$4)`,
+  [blankOp, blankBinding, randomUUID(), '仅限本地管理试用']);
+  assert.equal((await pending('?query=v')).items.some((item: any) => item.id === blankOp), false);
 });
 
 test('upload cancellation rejects live and linked operations and prevents both recovery paths from reviving an old request', async t => {

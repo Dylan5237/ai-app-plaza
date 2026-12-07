@@ -105,7 +105,8 @@ onMounted(load)
 </template>
 
 <style scoped>
-.identity-groups { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 14px; padding: 26px 32px 32px; background: var(--plaza-canvas); color: var(--plaza-ink); }
+.identity-groups { box-sizing: border-box; flex: 1; min-width: 0; max-width: 100%; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 14px; padding: 26px 32px 32px; background: var(--plaza-canvas); color: var(--plaza-ink); }
+.identity-groups > * { flex-shrink: 0; }
 .page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
 .eyebrow { margin: 0 0 6px; color: var(--plaza-muted); font-size: 12px; letter-spacing: .06em; }
 .eyebrow span { color: var(--plaza-line); }
@@ -115,8 +116,9 @@ h1 { margin: 0; color: var(--plaza-ink); font-size: 27px; font-weight: 680; line
 .context-note { margin: 0; color: var(--plaza-muted); font-size: 12px; line-height: 1.7; }
 .state { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border: 1px solid var(--plaza-line); border-radius: 10px; background: var(--plaza-surface); font-size: 13px; color: var(--plaza-text); }
 .state.error { border-color: #f3c6c6; background: #fdf1f1; color: var(--plaza-danger); }
-.center-table { border: 1px solid rgb(32 42 59 / .07); border-radius: 14px; overflow: hidden; background: var(--plaza-surface); box-shadow: 0 1px 2px rgb(28 37 51 / .03); }
+.center-table { box-sizing: border-box; flex: none; min-width: 0; max-width: 100%; border: 1px solid rgb(32 42 59 / .07); border-radius: 14px; overflow: hidden; background: var(--plaza-surface); box-shadow: 0 1px 2px rgb(28 37 51 / .03); }
 .identity-groups :deep(.el-table) { width: 100%; background: transparent; }
+.identity-groups :deep(.el-table__body-wrapper), .identity-groups :deep(.el-table__inner-wrapper) { overflow-x: auto; }
 .center-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 8px 16px; border-top: 1px solid rgb(32 42 59 / .06); color: var(--plaza-muted); font-size: 12px; }
 .cell-main { color: var(--plaza-ink); font-weight: 600; }
 .cell-count { color: var(--plaza-muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }

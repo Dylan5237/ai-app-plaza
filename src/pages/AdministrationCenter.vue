@@ -96,12 +96,20 @@ watch(() => props.mode, resetFilters)
 async function load() {
   const version = ++generation
   loading.value = true
+  if (!uncertain.value) error.value = ''
   try {
     const path = props.mode === 'governance' ? 'governance' : props.mode === 'administrators' ? 'administrators' : 'transfers'
     const data = await apiRequest(`/api/access/${path}`)
-    if (version === generation) rows.value = data.items
-  } catch (err) { if (version === generation) { rows.value = []; error.value = err.message } }
-  finally { if (version === generation) loading.value = false }
+    if (version === generation) {
+      rows.value = data.items
+      if (!uncertain.value) error.value = ''
+    }
+  } catch (err) {
+    if (version === generation) {
+      if ([401, 403].includes(err.status)) rows.value = []
+      error.value = err.message || '读取失败，请稍后重试。'
+    }
+  } finally { if (version === generation) loading.value = false }
 }
 async function edit(row) {
   if (busy.value) return
@@ -122,7 +130,7 @@ async function write(path, method, body, message) {
   if (busy.value) return
   if (!pending) pending = { path, method, body: { ...body, requestId: crypto.randomUUID(), confirmed: true }, message }
   const request = pending
-  busy.value = true; error.value = ''
+  busy.value = true; error.value = ''; notice.value = ''
   try {
     await apiRequest(request.path, { method: request.method, body: request.body })
     pending = null; uncertain.value = false; selected.value = null; notice.value = request.message
@@ -192,8 +200,7 @@ onMounted(load)
 
     <p v-if="mode === 'transfers'" class="center-note">应用交接已迁入「我的应用」的单个应用管理操作中。 <a :href="publicPath('/admin')">回到我的应用</a></p>
 
-    <div v-if="notice && !selected" class="state ok" role="status"><span>{{ notice }}</span></div>
-    <div v-else-if="uncertain && !selected" class="state warn" role="alert">
+    <div v-if="uncertain && !selected" class="state warn" role="alert">
       <span>{{ error || '操作结果尚未确认。请重试同一请求，或先读取原操作结果。' }}</span>
       <el-button type="primary" size="small" :loading="busy" @click="write()">核对并重试原操作</el-button>
     </div>
@@ -201,6 +208,7 @@ onMounted(load)
       <span>{{ error }}</span>
       <el-button size="small" :disabled="loading || busy" @click="load">重试</el-button>
     </div>
+    <div v-if="notice && !selected && !uncertain" class="state ok" role="status"><span>{{ notice }}</span></div>
 
     <section v-if="mode === 'governance'" class="summary-strip" data-testid="governance-summary" aria-label="应用归属概览">
       <button type="button" class="kpi-card" :class="{ active: ownershipFilter === 'all' }" :aria-pressed="ownershipFilter === 'all'" @click="ownershipFilter = 'all'">
@@ -360,6 +368,7 @@ onMounted(load)
 
 <style scoped>
 .administration-center { box-sizing: border-box; flex: 1; min-width: 0; max-width: 100%; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 14px; padding: 26px 32px 32px; color: var(--plaza-ink); background: var(--plaza-canvas); }
+.administration-center > * { flex-shrink: 0; }
 .page-head { display: flex; gap: 16px; justify-content: space-between; align-items: flex-start; }
 .eyebrow { margin: 0 0 6px; color: var(--plaza-muted); font-size: 12px; letter-spacing: .06em; }
 .eyebrow span { color: var(--plaza-line); }
@@ -382,7 +391,7 @@ onMounted(load)
 .center-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .center-toolbar :deep(.el-input) { width: 300px; max-width: 100%; }
 .center-toolbar :deep(.el-select) { width: 156px; }
-.center-table { box-sizing: border-box; min-width: 0; max-width: 100%; border: 1px solid rgb(32 42 59 / .07); border-radius: 14px; overflow: hidden; background: var(--plaza-surface); box-shadow: 0 1px 2px rgb(28 37 51 / .03); }
+.center-table { box-sizing: border-box; flex: none; min-width: 0; max-width: 100%; border: 1px solid rgb(32 42 59 / .07); border-radius: 14px; overflow: hidden; background: var(--plaza-surface); box-shadow: 0 1px 2px rgb(28 37 51 / .03); }
 .center-table :deep(.el-table) { width: 100%; background: transparent; }
 .center-table :deep(.el-table__body-wrapper), .center-table :deep(.el-table__inner-wrapper) { overflow-x: auto; }
 .center-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 8px 16px; border-top: 1px solid rgb(32 42 59 / .06); color: var(--plaza-muted); font-size: 12px; }
