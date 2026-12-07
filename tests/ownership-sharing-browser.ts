@@ -22,9 +22,12 @@ const errors: string[] = [];
 for (const surface of [page, receiver]) surface.on('pageerror', error => errors.push(error.message));
 const memberLabel = '测试普通成员（fixture.member）', adminLabel = '测试名册管理员（fixture.admin）';
 async function select(surface: Page, name: string, option: string) {
-  await surface.getByRole('combobox', { name, exact: true }).press('ArrowDown');
+  const combobox = surface.getByRole('combobox', { name, exact: true });
+  await combobox.press('ArrowDown');
   await surface.getByRole('option', { name: option, exact: true }).click();
-  await surface.keyboard.press('Escape');
+  if (await combobox.getAttribute('aria-expanded') === 'true') {
+    await surface.keyboard.press('Escape');
+  }
 }
 async function login(surface: Page, button: string) {
   await surface.goto(`${h.origin}/plaza/fixture/portal`);  await surface.getByRole('button', { name: button, exact: true }).click();
@@ -160,7 +163,22 @@ try {
     await uncertainDialog.getByText('待确认交接', { exact: true }).waitFor();
   };
   await ownerTransfer.click();
-  await uncertainDialog.getByRole('combobox', { name: '交接接收人' }).focus();
+  const receiverCombo = uncertainDialog.getByRole('combobox', { name: '交接接收人' });
+  await receiverCombo.focus();
+  await page.keyboard.press('Escape');
+  await uncertainDialog.waitFor({ state: 'hidden' });
+  await ownerTransfer.click();
+  await receiverCombo.press('ArrowDown');
+  assert.equal(await receiverCombo.getAttribute('aria-expanded'), 'true');
+  await page.keyboard.press('Escape');
+  assert.equal(await receiverCombo.getAttribute('aria-expanded'), 'false');
+  assert.equal(await uncertainDialog.isVisible(), true);
+  await page.keyboard.press('Escape');
+  await uncertainDialog.waitFor({ state: 'hidden' });
+  await ownerTransfer.click();
+  await receiverCombo.press('ArrowDown');
+  await page.getByRole('option', { name: memberLabel, exact: true }).click();
+  assert.equal(await receiverCombo.getAttribute('aria-expanded'), 'false');
   await page.keyboard.press('Escape');
   await uncertainDialog.waitFor({ state: 'hidden' });
   await ownerTransfer.click();
