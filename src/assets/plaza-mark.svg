@@ -1,6 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect x="8" y="9" width="20" height="20" rx="6" fill="#3c60c4"/>
-  <rect x="8" y="35" width="20" height="20" rx="6" fill="#7495e1"/>
-  <rect x="34" y="35" width="20" height="20" rx="6" fill="#3c60c4"/>
-  <rect x="35.5" y="10.5" width="17" height="17" rx="4.5" transform="rotate(45 44 19)" fill="#3c60c4"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2.5 -2.5 32 32">
+  <!-- Match the desktop brand mark in PlazaRail.vue, with padding for the rotation. -->
+  <g transform="rotate(-7 13.5 13.5)">
+    <rect width="12" height="12" rx="3" fill="#3549be"/>
+    <path fill="#ffae7e"
+      d="M18 0 H19 A8 8 0 0 1 27 8 V9 A3 3 0 0 1 24 12 H18 A3 3 0 0 1 15 9 V3 A3 3 0 0 1 18 0 Z"/>
+    <rect y="15" width="12" height="12" rx="3" fill="#aeb9f4"/>
+    <path fill="#3549be"
+      d="M18 15 H24 A3 3 0 0 1 27 18 V20 A7 7 0 0 1 20 27 H18 A3 3 0 0 1 15 24 V18 A3 3 0 0 1 18 15 Z"/>
+  </g>
 </svg>
